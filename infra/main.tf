@@ -46,3 +46,69 @@ resource "google_project_iam_member" "pipeline" {
   role    = each.value
   member  = google_service_account.pipeline.member
 }
+
+# Datasets of the UI (predictions) and its dev copy. The predictor rebuilds them, so they may be removed with the rest.
+resource "google_bigquery_dataset" "pfas_trace" {
+  for_each   = toset(["pfas_trace", "pfas_trace_dev"])
+  dataset_id = each.value
+  location   = var.location
+
+  delete_contents_on_destroy = true
+
+  depends_on = [google_project_service.services]
+}
+
+# Read-only identity of the UI API. Its key is created with `make sa-keys`, not here, so it stays out of the state.
+resource "google_service_account" "ui_reader" {
+  account_id   = "pfas-ui-reader"
+  display_name = "PFAS UI reader"
+
+  depends_on = [google_project_service.services]
+}
+
+# Identity of the predictor: reads the features, writes the predictions.
+resource "google_service_account" "predictor" {
+  account_id   = "pfas-predictor"
+  display_name = "PFAS predictor"
+
+  depends_on = [google_project_service.services]
+}
+
+resource "google_project_iam_member" "ui_reader" {
+  for_each = toset(["roles/bigquery.readSessionUser", "roles/bigquery.jobUser"])
+  project  = var.project_id
+  role     = each.value
+  member   = google_service_account.ui_reader.member
+}
+
+resource "google_project_iam_member" "predictor" {
+  for_each = toset(["roles/bigquery.readSessionUser", "roles/bigquery.jobUser"])
+  project  = var.project_id
+  role     = each.value
+  member   = google_service_account.predictor.member
+}
+
+resource "google_bigquery_dataset_iam_member" "ui_reader_import" {
+  dataset_id = google_bigquery_dataset.pfas_import.dataset_id
+  role       = "roles/bigquery.dataViewer"
+  member     = google_service_account.ui_reader.member
+}
+
+resource "google_bigquery_dataset_iam_member" "ui_reader_trace" {
+  dataset_id = google_bigquery_dataset.pfas_trace["pfas_trace"].dataset_id
+  role       = "roles/bigquery.dataViewer"
+  member     = google_service_account.ui_reader.member
+}
+
+resource "google_bigquery_dataset_iam_member" "predictor_import" {
+  dataset_id = google_bigquery_dataset.pfas_import.dataset_id
+  role       = "roles/bigquery.dataViewer"
+  member     = google_service_account.predictor.member
+}
+
+resource "google_bigquery_dataset_iam_member" "predictor_trace" {
+  for_each   = google_bigquery_dataset.pfas_trace
+  dataset_id = each.value.dataset_id
+  role       = "roles/bigquery.dataEditor"
+  member     = google_service_account.predictor.member
+}
