@@ -87,6 +87,7 @@ class TestTransformAll:
 
         assert FACILITY_TOKEN_COLUMNS == [
             "location_id", "rank", "source_group", "category", "type", "distance_km", "bearing_sin", "bearing_cos",
+            "facility_id",
         ]
         assert list(tokens.columns) == FACILITY_TOKEN_COLUMNS
 

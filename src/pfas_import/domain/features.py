@@ -11,7 +11,7 @@
 """
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
@@ -55,16 +55,17 @@ PRESUMPTIVE_CATEGORY: str = "Presumptive"
 TIER1_GROUPS: dict[str, str] = {PRODUCER_CATEGORY: "producer", USER_CATEGORY: "user"}
 FACILITY_TOKEN_COLUMNS: list[str] = [
     LOCATION_ID_COLUMN, "rank", "source_group", "category", "type",
-    "distance_km", "bearing_sin", "bearing_cos",
+    "distance_km", "bearing_sin", "bearing_cos", "facility_id",
 ]
 
 
 @dataclass(frozen=True)
 class TransformOutput:
-    """Both published tables of one transform run; they share `location_id`."""
+    """The tables of one transform run; features and tokens share `location_id`, tokens and facilities `facility_id`."""
 
     features: pd.DataFrame
     facility_tokens: pd.DataFrame
+    facilities: pd.DataFrame
 
 
 def _filter_france(df: pd.DataFrame) -> pd.DataFrame:
@@ -106,97 +107,6 @@ def _normalize_feature_name(value: str) -> str:
     return normalized
 
 
-def _add_source_features(
-    feature_df: pd.DataFrame,
-    source_df: pd.DataFrame,
-    prefix: str,
-    valid_measurements: np.ndarray,
-    measurement_coords: np.ndarray,
-) -> None:
-    """Add nearest-source distance and counts in disjoint distance bands."""
-
-    distance_column: str = f"{prefix}_distance_min"
-
-    feature_df[distance_column] = np.nan
-
-    for lower_km, upper_km in COUNT_BANDS_KM:
-        feature_name: str = (
-            f"{prefix}_count_{lower_km:g}_{upper_km:g}km"
-        )
-        feature_df[feature_name] = np.nan
-
-    source_coordinates: pd.DataFrame = source_df[
-        ["lat", "lon"]
-    ].apply(pd.to_numeric, errors="coerce")
-
-    valid_sources: pd.Series = (
-        source_coordinates.notna().all(axis=1)
-        & source_coordinates["lat"].between(-90, 90)
-        & source_coordinates["lon"].between(-180, 180)
-    )
-
-    source_coords: np.ndarray = np.radians(
-        source_coordinates.loc[valid_sources].to_numpy(
-            dtype=np.float64
-        )
-    )
-
-    valid_indices: np.ndarray = np.flatnonzero(valid_measurements)
-
-    if len(source_coords) == 0:
-        for lower_km, upper_km in COUNT_BANDS_KM:
-            feature_df.loc[
-                valid_indices,
-                f"{prefix}_count_{lower_km:g}_{upper_km:g}km",
-            ] = 0
-        return
-
-    tree: BallTree = BallTree(source_coords, metric="haversine")
-
-    for start in range(0, len(valid_indices), BATCH_SIZE):
-        indices: np.ndarray = valid_indices[
-            start : start + BATCH_SIZE
-        ]
-        batch_coords: np.ndarray = measurement_coords[indices]
-
-        distances_rad, _ = tree.query(batch_coords, k=1)
-
-        feature_df.loc[indices, distance_column] = (
-            distances_rad[:, 0] * EARTH_RADIUS_KM
-        )
-
-        # Count sources cumulatively within each upper boundary.
-        cumulative_counts: dict[float, np.ndarray] = {}
-
-        for _, upper_km in COUNT_BANDS_KM:
-            counts: np.ndarray = np.asarray(
-                tree.query_radius(
-                    batch_coords,
-                    r=upper_km / EARTH_RADIUS_KM,
-                    count_only=True,
-                ),
-                dtype=np.int64,
-            )
-            cumulative_counts[upper_km] = counts
-
-        # Convert cumulative counts into disjoint distance bands.
-        for band_index, (lower_km, upper_km) in enumerate(
-            COUNT_BANDS_KM
-        ):
-            upper_counts: np.ndarray = cumulative_counts[upper_km]
-
-            if band_index == 0:
-                band_counts: np.ndarray = upper_counts
-            else:
-                lower_counts: np.ndarray = cumulative_counts[lower_km]
-                band_counts = upper_counts - lower_counts
-
-            feature_df.loc[
-                indices,
-                f"{prefix}_count_{lower_km:g}_{upper_km:g}km",
-            ] = band_counts
-
-
 def _get_measurement_coordinates(
     feature_df: pd.DataFrame,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -217,55 +127,6 @@ def _get_measurement_coordinates(
     )
 
     return valid_measurements, measurement_coords
-
-
-def _extract_tier1_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Extract TierA: proximity to PFAS source categories."""
-
-    cleaned_df: pd.DataFrame = _clean_invalid_records(df)
-
-    tier1_feature_df: pd.DataFrame = (
-        cleaned_df.loc[
-            cleaned_df["category"] == "Measurement",
-            MEASUREMENT_COLUMNS,
-        ]
-        .copy()
-        .reset_index(drop=True)
-    )
-
-    # Source records must not be filtered by measurement-date requirements.
-    producers_df: pd.DataFrame = df.loc[
-        df["category"] == PRODUCER_CATEGORY
-    ]
-
-    users_df: pd.DataFrame = df.loc[
-        df["category"] == USER_CATEGORY
-    ]
-
-    presumptives_df: pd.DataFrame = df.loc[
-        df["category"] == PRESUMPTIVE_CATEGORY
-    ]
-
-    valid_measurements, measurement_coords = (
-        _get_measurement_coordinates(tier1_feature_df)
-    )
-
-    source_categories: dict[str, pd.DataFrame] = {
-        "producer": producers_df,
-        "user": users_df,
-        "presumptive": presumptives_df,
-    }
-
-    for prefix, source_df in source_categories.items():
-        _add_source_features(
-            feature_df=tier1_feature_df,
-            source_df=source_df,
-            prefix=prefix,
-            valid_measurements=valid_measurements,
-            measurement_coords=measurement_coords,
-        )
-
-    return tier1_feature_df
 
 
 def _presumptive_with_groups(df: pd.DataFrame) -> pd.DataFrame:
@@ -322,35 +183,6 @@ def _tier2_prefixes(presumptive_df: pd.DataFrame) -> dict[str, str]:
     return group_names
 
 
-def _extract_tier2_features(
-    df: pd.DataFrame,
-    feature_df: pd.DataFrame,
-) -> pd.DataFrame:
-    """Extract TierB: proximity to dynamic presumptive source groups."""
-
-    presumptive_df = _presumptive_with_groups(df)
-
-    valid_measurements, measurement_coords = (
-        _get_measurement_coordinates(feature_df)
-    )
-
-    group_names = _tier2_prefixes(presumptive_df)
-
-    for prefix, source_group in group_names.items():
-        source_df: pd.DataFrame = presumptive_df.loc[
-            presumptive_df["_source_group"] == source_group
-        ]
-
-        _add_source_features(
-            feature_df=feature_df,
-            source_df=source_df,
-            prefix=prefix,
-            valid_measurements=valid_measurements,
-            measurement_coords=measurement_coords,
-        )
-
-    return feature_df
-
 def _compress_dataframe(df : pd.DataFrame) -> pd.DataFrame:
     """Reduces size of dataframe by downcasting numerical columns.
 
@@ -396,8 +228,9 @@ def _add_location_ids(feature_df: pd.DataFrame) -> None:
     )
 
 
-def _facilities(df: pd.DataFrame) -> pd.DataFrame:
-    """All facilities with valid coordinates: lat, lon, source_group, category, type."""
+def facilities_table(mainland_df: pd.DataFrame) -> pd.DataFrame:
+    """The pfas_facilities table: every facility with valid coordinates, `facility_id` = row number."""
+    df = mainland_df
     tier1 = df.loc[df["category"].isin(list(TIER1_GROUPS))].copy()
     tier1["source_group"] = tier1["category"].map(TIER1_GROUPS)
 
@@ -412,12 +245,124 @@ def _facilities(df: pd.DataFrame) -> pd.DataFrame:
         facilities["lat"].between(-90, 90)
         & facilities["lon"].between(-180, 180)
     )
-    facilities = facilities.loc[valid, ["lat", "lon", "source_group", "category", "type"]]
-    facilities["type"] = facilities["type"].astype("string").str.strip()
+    columns = ["lat", "lon", "source_group", "category", "type", "sector", "name", "city"]
+    facilities = facilities.loc[valid, columns].copy()
+    for column in ("type", "sector", "name", "city"):
+        facilities[column] = facilities[column].astype("string").str.strip()
     # Sorted so that ties in distance always resolve to the same facility order.
-    return facilities.sort_values(
+    facilities = facilities.sort_values(
         ["lat", "lon", "source_group", "category", "type"], kind="mergesort"
     ).reset_index(drop=True)
+    facilities.insert(0, "facility_id", np.arange(len(facilities), dtype=np.int64))
+    return facilities
+
+
+def _feature_columns(prefix: str) -> list[str]:
+    return [f"{prefix}_distance_min"] + [f"{prefix}_count_{lo:g}_{hi:g}km" for lo, hi in COUNT_BANDS_KM]
+
+
+def _tree(facilities: pd.DataFrame) -> BallTree | None:
+    if facilities.empty:
+        return None
+    return BallTree(np.radians(facilities[["lat", "lon"]].to_numpy(dtype=np.float64)), metric="haversine")
+
+
+@dataclass(frozen=True)
+class FacilityIndex:
+    """BallTrees over the pfas_facilities table: the one place that turns points into features and tokens."""
+
+    facilities: pd.DataFrame
+    _trees: dict[str, BallTree | None] = field(repr=False, compare=False)
+    _all_tree: BallTree | None = field(repr=False, compare=False)
+
+    @classmethod
+    def build(cls, facilities: pd.DataFrame) -> FacilityIndex:
+        group = facilities["source_group"]
+        presumptive = facilities.loc[facilities["category"] == PRESUMPTIVE_CATEGORY]
+        trees: dict[str, BallTree | None] = {
+            "producer": _tree(facilities.loc[group == "producer"]),
+            "user": _tree(facilities.loc[group == "user"]),
+            "presumptive": _tree(presumptive),
+        }
+        # Tier-2 columns follow the sorted source-group names, as before; a group is its sector, else its type.
+        names = presumptive["sector"].fillna(presumptive["type"].mask(presumptive["type"] == "", pd.NA))
+        by_prefix = dict(zip(presumptive["source_group"], names))
+        for prefix in sorted(by_prefix, key=lambda p: str(by_prefix[p])):
+            trees[prefix] = _tree(presumptive.loc[presumptive["source_group"] == prefix])
+        return cls(facilities=facilities, _trees=trees, _all_tree=_tree(facilities))
+
+    def features(self, points: pd.DataFrame) -> pd.DataFrame:
+        """Nearest-source distance and band counts per source group, one row per point (same index)."""
+        valid, coords = _get_measurement_coordinates(points)
+        positions = np.flatnonzero(valid)
+        columns: dict[str, np.ndarray] = {}
+        for prefix, tree in self._trees.items():
+            for column in _feature_columns(prefix):
+                columns[column] = np.full(len(points), np.nan)
+            for start in range(0, len(positions), BATCH_SIZE):
+                rows = positions[start:start + BATCH_SIZE]
+                batch = coords[rows]
+                if tree is None:
+                    for lo, hi in COUNT_BANDS_KM:
+                        columns[f"{prefix}_count_{lo:g}_{hi:g}km"][rows] = 0
+                    continue
+                columns[f"{prefix}_distance_min"][rows] = tree.query(batch, k=1)[0][:, 0] * EARTH_RADIUS_KM
+                # Cumulative counts within each upper bound, then differences give the disjoint bands.
+                cumulative = {
+                    hi: np.asarray(
+                        tree.query_radius(batch, r=hi / EARTH_RADIUS_KM, count_only=True), dtype=np.int64
+                    )
+                    for _, hi in COUNT_BANDS_KM
+                }
+                for i, (lo, hi) in enumerate(COUNT_BANDS_KM):
+                    columns[f"{prefix}_count_{lo:g}_{hi:g}km"][rows] = cumulative[hi] - (cumulative[lo] if i else 0)
+        return pd.DataFrame(columns, index=points.index)
+
+    def tokens(self, points: pd.DataFrame, location_ids: np.ndarray) -> pd.DataFrame:
+        """Long table of the K_FACILITIES nearest facilities within MAX_FACILITY_KM per point.
+
+        One row per (location_id, rank), rank 1 = nearest; points without a facility in range have no rows.
+        """
+        empty = pd.DataFrame({column: pd.Series(dtype=dtype) for column, dtype in (
+            (LOCATION_ID_COLUMN, "int64"), ("rank", "int64"), ("source_group", "string"),
+            ("category", "string"), ("type", "string"), ("distance_km", "float64"),
+            ("bearing_sin", "float64"), ("bearing_cos", "float64"), ("facility_id", "int64"),
+        )})
+        if self._all_tree is None or points.empty:
+            return empty
+
+        facilities = self.facilities
+        facility_rad = np.radians(facilities[["lat", "lon"]].to_numpy(dtype=np.float64))
+        point_rad = np.radians(points[["lat", "lon"]].to_numpy(dtype=np.float64))
+        k = min(K_FACILITIES, len(facilities))
+
+        parts: list[pd.DataFrame] = []
+        for start in range(0, len(points), BATCH_SIZE):
+            batch = point_rad[start:start + BATCH_SIZE]
+            distances_rad, indices = self._all_tree.query(batch, k=k)
+            distances_km = distances_rad * EARTH_RADIUS_KM
+
+            rows, slots = np.nonzero(distances_km <= MAX_FACILITY_KM)
+            facility_index = indices[rows, slots]
+            bearings = _bearings(batch[rows], facility_rad[facility_index])
+
+            chosen = facilities.iloc[facility_index]
+            parts.append(pd.DataFrame({
+                LOCATION_ID_COLUMN: location_ids[start:start + BATCH_SIZE][rows],
+                "rank": slots + 1,
+                "source_group": chosen["source_group"].to_numpy(),
+                "category": chosen["category"].to_numpy(),
+                "type": chosen["type"].to_numpy(),
+                "distance_km": distances_km[rows, slots],
+                "bearing_sin": np.sin(bearings),
+                "bearing_cos": np.cos(bearings),
+                "facility_id": chosen["facility_id"].to_numpy(),
+            }))
+
+        tokens = pd.concat(parts, ignore_index=True) if parts else empty
+        for column in ("source_group", "category", "type"):
+            tokens[column] = tokens[column].astype("string")
+        return tokens[FACILITY_TOKEN_COLUMNS]
 
 
 def _bearings(from_rad: np.ndarray, to_rad: np.ndarray) -> np.ndarray:
@@ -434,70 +379,20 @@ def _bearings(from_rad: np.ndarray, to_rad: np.ndarray) -> np.ndarray:
     )
 
 
-def _facility_tokens(mainland_df: pd.DataFrame, feature_df: pd.DataFrame) -> pd.DataFrame:
-    """Long table of the K_FACILITIES nearest facilities within MAX_FACILITY_KM per measurement location.
-
-    One row per (location_id, rank), rank 1 = nearest. Locations without a facility in range have no
-    rows. Must run before `_compress_dataframe`, which may round the coordinates.
-    """
-    locations = (
-        feature_df[[LOCATION_ID_COLUMN, "lat", "lon"]]
-        .drop_duplicates(LOCATION_ID_COLUMN)
-        .sort_values(LOCATION_ID_COLUMN)
-    )
-    facilities = _facilities(mainland_df)
-    empty = pd.DataFrame({column: pd.Series(dtype=dtype) for column, dtype in (
-        (LOCATION_ID_COLUMN, "int64"), ("rank", "int64"), ("source_group", "string"),
-        ("category", "string"), ("type", "string"), ("distance_km", "float64"),
-        ("bearing_sin", "float64"), ("bearing_cos", "float64"),
-    )})
-    if facilities.empty or locations.empty:
-        return empty
-
-    facility_rad = np.radians(facilities[["lat", "lon"]].to_numpy(dtype=np.float64))
-    location_rad = np.radians(locations[["lat", "lon"]].to_numpy(dtype=np.float64))
-    location_ids = locations[LOCATION_ID_COLUMN].to_numpy()
-    k = min(K_FACILITIES, len(facilities))
-    tree = BallTree(facility_rad, metric="haversine")
-
-    parts: list[pd.DataFrame] = []
-    for start in range(0, len(locations), BATCH_SIZE):
-        batch = location_rad[start:start + BATCH_SIZE]
-        distances_rad, indices = tree.query(batch, k=k)
-        distances_km = distances_rad * EARTH_RADIUS_KM
-        in_range = distances_km <= MAX_FACILITY_KM
-
-        rows, slots = np.nonzero(in_range)
-        facility_index = indices[rows, slots]
-        bearings = _bearings(batch[rows], facility_rad[facility_index])
-
-        chosen = facilities.iloc[facility_index]
-        parts.append(pd.DataFrame({
-            LOCATION_ID_COLUMN: location_ids[start:start + BATCH_SIZE][rows],
-            "rank": slots + 1,
-            "source_group": chosen["source_group"].to_numpy(),
-            "category": chosen["category"].to_numpy(),
-            "type": chosen["type"].to_numpy(),
-            "distance_km": distances_km[rows, slots],
-            "bearing_sin": np.sin(bearings),
-            "bearing_cos": np.cos(bearings),
-        }))
-
-    tokens = pd.concat(parts, ignore_index=True) if parts else empty
-    for column in ("source_group", "category", "type"):
-        tokens[column] = tokens[column].astype("string")
-    return tokens[FACILITY_TOKEN_COLUMNS]
-
-
 def transform_all(df: pd.DataFrame) -> TransformOutput:
     """Extract the feature table and the facility tokens from the raw dataset."""
     mainland_df = _filter_mainland_france(df)
 
-    logger.info("Starting tier1 feature extraction...")
-    feature_df: pd.DataFrame = _extract_tier1_features(mainland_df)
-
-    logger.info("Starting tier2 feature extraction...")
-    feature_df = _extract_tier2_features(mainland_df, feature_df)
+    logger.info("Building the facility index and extracting features...")
+    facilities = facilities_table(mainland_df)
+    index = FacilityIndex.build(facilities)
+    measurements = _clean_invalid_records(mainland_df)
+    feature_df: pd.DataFrame = (
+        measurements.loc[measurements["category"] == "Measurement", MEASUREMENT_COLUMNS]
+        .copy()
+        .reset_index(drop=True)
+    )
+    feature_df = pd.concat([feature_df, index.features(feature_df)], axis=1)
 
     logger.info("Converting to datetime and adding year and location ids...")
     feature_df["date"] = pd.to_datetime(feature_df["date"])
@@ -505,7 +400,12 @@ def transform_all(df: pd.DataFrame) -> TransformOutput:
     _add_location_ids(feature_df)
 
     logger.info("Starting facility token extraction...")
-    tokens_df = _facility_tokens(mainland_df, feature_df)
+    locations = (
+        feature_df[[LOCATION_ID_COLUMN, "lat", "lon"]]
+        .drop_duplicates(LOCATION_ID_COLUMN)
+        .sort_values(LOCATION_ID_COLUMN)
+    )
+    tokens_df = index.tokens(locations, locations[LOCATION_ID_COLUMN].to_numpy())
     logger.info(
         "Facility tokens: %s rows for %s of %s locations",
         len(tokens_df), tokens_df[LOCATION_ID_COLUMN].nunique(), feature_df[LOCATION_ID_COLUMN].nunique(),
@@ -515,7 +415,7 @@ def transform_all(df: pd.DataFrame) -> TransformOutput:
     feature_df = _compress_dataframe(feature_df)
     tokens_df = _compress_dataframe(tokens_df)
 
-    return TransformOutput(features=feature_df, facility_tokens=tokens_df)
+    return TransformOutput(features=feature_df, facility_tokens=tokens_df, facilities=facilities)
 
 
 def transform(df: pd.DataFrame) -> pd.DataFrame:
