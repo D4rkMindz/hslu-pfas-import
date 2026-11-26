@@ -11,7 +11,7 @@ from fsspec.implementations.local import LocalFileSystem
 
 from pfas_import import logging_setup
 from pfas_import.config import GCS_S3_ENDPOINT, Target, get_settings
-from pfas_import.repository.features import FACILITY_TOKENS_TABLE, FeatureRepository
+from pfas_import.repository.features import FACILITIES_TABLE, FACILITY_TOKENS_TABLE, FeatureRepository
 from pfas_import.repository.files import DatasetFiles
 from pfas_import.repository.ingestion_state import (
     BigQueryIngestionState,
@@ -19,6 +19,7 @@ from pfas_import.repository.ingestion_state import (
     PostgresIngestionState,
 )
 from pfas_import.source.pfas_hub import PfasHubSource
+from pfas_import.storage.base import FeatureStore
 from pfas_import.storage.object_store import ObjectStore
 from pfas_import.storage.postgres import PostgresStore, connect
 
@@ -30,19 +31,21 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Publication:
-    """Where `load` publishes: the features, the facility tokens and the ingestion state, in the same store."""
+    """Where `load` publishes: the features, the facility tokens, the facilities and the ingestion state, in the same store."""
 
     features: FeatureRepository
     facility_tokens: FeatureRepository
+    facilities: FeatureRepository
     state: IngestionStateRepository
 
 
 @dataclass(frozen=True)
 class PublishedTables:
-    """What `verify` reads back: both published tables, in the same store."""
+    """What `verify` reads back: all three published tables, in the same store."""
 
     features: FeatureRepository
     facility_tokens: FeatureRepository
+    facilities: FeatureRepository
 
 
 def configure_logging(mode: logging_setup.OutputMode) -> None:
@@ -152,21 +155,25 @@ def ingestion_state() -> Iterator[IngestionStateRepository]:
         yield PostgresIngestionState(store)
 
 
+def _repositories(store: FeatureStore) -> tuple[FeatureRepository, FeatureRepository, FeatureRepository]:
+    return (
+        FeatureRepository(store),
+        FeatureRepository(store, FACILITY_TOKENS_TABLE),
+        FeatureRepository(store, FACILITIES_TABLE),
+    )
+
+
 @contextmanager
 def publication() -> Iterator[Publication]:
     """Features and ingestion state share one store. `local` shares one PostgreSQL connection, so `load`
     writes both in one transaction."""
     if target() == "cloud":
         with _bigquery() as store:
-            yield Publication(
-                FeatureRepository(store), FeatureRepository(store, FACILITY_TOKENS_TABLE), BigQueryIngestionState(store)
-            )
+            yield Publication(*_repositories(store), BigQueryIngestionState(store))
         return
 
     with _postgres() as store:
-        yield Publication(
-            FeatureRepository(store), FeatureRepository(store, FACILITY_TOKENS_TABLE), PostgresIngestionState(store)
-        )
+        yield Publication(*_repositories(store), PostgresIngestionState(store))
 
 
 @contextmanager
@@ -178,11 +185,11 @@ def published_features() -> Iterator[FeatureRepository]:
 
 @contextmanager
 def published_tables() -> Iterator[PublishedTables]:
-    """Both published tables on one store connection. `local` = PostgreSQL, `cloud` = BigQuery."""
+    """All three published tables on one store connection. `local` = PostgreSQL, `cloud` = BigQuery."""
     if target() == "cloud":
         with _bigquery() as store:
-            yield PublishedTables(FeatureRepository(store), FeatureRepository(store, FACILITY_TOKENS_TABLE))
+            yield PublishedTables(*_repositories(store))
         return
 
     with _postgres() as store:
-        yield PublishedTables(FeatureRepository(store), FeatureRepository(store, FACILITY_TOKENS_TABLE))
+        yield PublishedTables(*_repositories(store))

@@ -17,7 +17,7 @@ import pytest
 
 from pfas_import.domain.features import transform, transform_all
 from pfas_import.domain.sql_dialect import BIGQUERY, POSTGRES
-from pfas_import.repository.files import FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY
+from pfas_import.repository.files import FACILITIES_KEY, FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY
 from pfas_import.verification import checks, verify
 from pfas_import.verification.checks import CheckResult, Severity
 
@@ -33,6 +33,7 @@ FEATURES = (
 
 FEATURES_TABLE = "pfas_features"
 TOKENS_TABLE = "pfas_facility_tokens"
+FACILITIES_TABLE = "pfas_facilities"
 
 
 class DuckDBTarget:
@@ -107,6 +108,7 @@ def token_rows(location_id: int, distances: Sequence[float]) -> list[dict]:
     return [
         {
             "location_id": location_id,
+            "facility_id": rank - 1,
             "rank": rank,
             "source_group": "producer",
             "category": "PFAS production facility",
@@ -132,18 +134,53 @@ def valid_tokens() -> pd.DataFrame:
     return as_token_frame(token_rows(3, [1.5, 12.0, 12.0, 99.5]) + token_rows(1, [40.0]))
 
 
+def valid_facilities() -> pd.DataFrame:
+    """Facilities 0..39, all producers in the group, category and type of `token_rows`; the last has no group."""
+    n = 40
+    df = pd.DataFrame({
+        "facility_id": np.arange(n, dtype=np.int64),
+        "lat": np.linspace(42.0, 50.0, n),
+        "lon": np.linspace(-4.0, 8.0, n),
+        "source_group": ["producer"] * (n - 1) + [None],
+        "category": ["PFAS production facility"] * n,
+        "type": ["Fluorochemicals"] * n,
+        "sector": [None] * n,
+        "name": [f"f{i}" for i in range(n)],
+        "city": [None] * n,
+    })
+    return df
+
+
+def mutated_facilities(change: Callable[[pd.DataFrame], None]) -> pd.DataFrame:
+    df = valid_facilities()
+    change(df)
+    return df
+
+
+def facility_check(name: str) -> str:
+    return checks.FACILITY_LABEL + name
+
+
+def facility_results_for(file_df: pd.DataFrame, table_df: pd.DataFrame | None = None) -> dict[str, CheckResult]:
+    table = file_df.copy() if table_df is None else table_df
+    return {r.check: r for r in verify.run_facilities(DuckDBTarget(table, FACILITIES_TABLE), file_df)}
+
+
 def token_results_for(
     file_df: pd.DataFrame,
     table_df: pd.DataFrame | None = None,
     features: pd.DataFrame | None = None,
+    facilities: pd.DataFrame | None = None,
 ) -> dict[str, CheckResult]:
     """Run the token checks: `file_df` is the token import file, `table_df` the published token table
-    (default: equal), `features` the published feature table (default: `valid_features()`)."""
+    (default: equal), `features` the published feature table (default: `valid_features()`), `facilities` the published facility table (default: `valid_facilities()`)."""
     table = file_df.copy() if table_df is None else table_df
     con = duckdb.connect()
     feature_target = DuckDBTarget(valid_features() if features is None else features, FEATURES_TABLE, con)
+    facility_target = DuckDBTarget(valid_facilities() if facilities is None else facilities, FACILITIES_TABLE, con)
     token_target = DuckDBTarget(table, TOKENS_TABLE, con)
-    return {r.check: r for r in verify.run_tokens(token_target, file_df, feature_target.table_sql)}
+    results = verify.run_tokens(token_target, file_df, feature_target.table_sql, facility_target.table_sql)
+    return {r.check: r for r in results}
 
 
 def mutated_tokens(change: Callable[[pd.DataFrame], None]) -> pd.DataFrame:
@@ -400,13 +437,14 @@ class TestSql:
 
     def test_bigquery_token_rules_quote_with_backticks(self):
         sql = checks.token_rule_checks_sql(
-            "`p.d.tokens`", "`p.d.features`", list(checks.TOKEN_COLUMNS), BIGQUERY
+            "`p.d.tokens`", "`p.d.features`", "`p.d.facilities`", list(checks.TOKEN_COLUMNS), BIGQUERY
         )
 
         assert '"' not in sql
         for column in checks.TOKEN_COLUMNS:
             assert f"`{column}`" in sql
         assert "FROM `p.d.features`" in sql
+        assert "JOIN `p.d.facilities`" in sql
 
 
 class TestTransformContract:
@@ -449,9 +487,12 @@ class TestTransformContract:
         con = duckdb.connect()
         features = DuckDBTarget(output.features, FEATURES_TABLE, con)
         tokens = DuckDBTarget(output.facility_tokens, TOKENS_TABLE, con)
+        facilities = DuckDBTarget(output.facilities, FACILITIES_TABLE, con)
 
-        results = verify.run(features, output.features) + verify.run_tokens(
-            tokens, output.facility_tokens, features.table_sql
+        results = (
+            verify.run(features, output.features)
+            + verify.run_tokens(tokens, output.facility_tokens, features.table_sql, facilities.table_sql)
+            + verify.run_facilities(facilities, output.facilities)
         )
 
         assert len(output.facility_tokens) > 0
@@ -491,6 +532,8 @@ class TestTokenValidData:
             token_check("(location_id, rank) is unique"),
             token_check("ranks are consecutive from 1 and sorted by distance"),
             token_check("every location_id exists in the feature table"),
+            token_check("every facility_id exists in the facility table"),
+            token_check("source_group, category and type equal those of the facility"),
         }
         assert any(name.startswith(token_check("no NULL in")) for name in results)
 
@@ -512,7 +555,9 @@ class TestTokenReconciliation:
         con = duckdb.connect()
         features = DuckDBTarget(valid_features(), FEATURES_TABLE, con)
 
-        results = verify.run_tokens(DuckDBTarget(None, TOKENS_TABLE, con), valid_tokens(), features.table_sql)
+        results = verify.run_tokens(
+            DuckDBTarget(None, TOKENS_TABLE, con), valid_tokens(), features.table_sql, '"pfas_facilities"'
+        )
 
         assert [(r.check, r.passed) for r in results] == [(token_check("published table exists"), False)]
 
@@ -540,7 +585,7 @@ class TestTokenReconciliation:
 
         assert names == {
             token_check("reconciliation: non-NULL count per column equals the import file"),
-            token_check("no NULL in location_id, rank, source_group, category, type, distance_km, "
+            token_check("no NULL in location_id, facility_id, rank, source_group, category, type, distance_km, "
                         "bearing_sin, bearing_cos"),
         }
 
@@ -686,6 +731,101 @@ class TestTokenRules:
         assert result.failures == 1
 
 
+class TestTokenFacilityRules:
+    def test_unknown_facility_id(self):
+        def change(df):
+            df.loc[4, "facility_id"] = 99
+
+        result = only_failure(token_results_for(mutated_tokens(change)))
+
+        assert result.check == token_check("every facility_id exists in the facility table")
+        assert result.failures == 1
+
+    @pytest.mark.parametrize(("column", "value"), [
+        ("source_group", "user"), ("category", "Known PFAS user"), ("type", "Airport"),
+    ])
+    def test_token_differs_from_its_facility(self, column, value):
+        def change(df):
+            df.loc[1, column] = value
+
+        result = only_failure(token_results_for(mutated_tokens(change)))
+
+        assert result.check == token_check("source_group, category and type equal those of the facility")
+        assert result.failures == 1
+
+    def test_facility_without_group_fails_for_a_token_with_one(self):
+        def change(df):
+            df.loc[3, "facility_id"] = 39  # Paris rank 4 points at the facility without a group
+
+        result = only_failure(token_results_for(mutated_tokens(change)))
+
+        assert result.check == token_check("source_group, category and type equal those of the facility")
+
+    def test_facility_without_group_is_fine_when_no_token_uses_it(self):
+        assert failed(token_results_for(valid_tokens())) == set()
+
+
+class TestFacilities:
+    def test_valid_facilities_pass(self):
+        results = facility_results_for(valid_facilities())
+
+        assert failed(results) == set()
+        assert facility_check("facility_id is unique and consecutive from 0") in results
+
+    def test_missing_table(self):
+        results = verify.run_facilities(DuckDBTarget(None, FACILITIES_TABLE), valid_facilities())
+
+        assert [(r.check, r.passed) for r in results] == [(facility_check("published table exists"), False)]
+
+    def test_missing_column(self):
+        df = valid_facilities().drop(columns=["city"])
+
+        result = only_failure(facility_results_for(df))
+
+        assert result.check == facility_check("schema: all facility columns are present")
+
+    def test_dropped_row(self):
+        names = failed(facility_results_for(valid_facilities(), valid_facilities().iloc[:-1]))
+
+        assert facility_check("reconciliation: row count equals the import file") in names
+
+    @pytest.mark.parametrize("change", [
+        lambda df: df.__setitem__("facility_id", np.arange(1, 41)),  # starts at 1
+        lambda df: df.loc.__setitem__((5, "facility_id"), 4),  # duplicate
+        lambda df: df.loc.__setitem__((39, "facility_id"), 41),  # gap
+    ])
+    def test_facility_id_not_unique_or_consecutive(self, change):
+        df = mutated_facilities(change)
+
+        names = failed(facility_results_for(df))
+
+        assert facility_check("facility_id is unique and consecutive from 0") in names
+
+    @pytest.mark.parametrize(("column", "value"), [
+        ("lat", 51.5), ("lat", 16.2), ("lon", -61.5), ("lon", 9.7),
+    ])
+    def test_coordinates_outside_mainland_france(self, column, value):
+        def change(df):
+            df.loc[2, column] = value
+
+        result = only_failure(facility_results_for(mutated_facilities(change)))
+
+        assert result.check.startswith(facility_check("coordinates in mainland France"))
+        assert result.failures == 1
+
+    @pytest.mark.parametrize("column", ["lat", "category", "type"])
+    def test_null_in_required_column(self, column):
+        def change(df):
+            df.loc[2, column] = None
+
+        names = failed(facility_results_for(mutated_facilities(change)))
+
+        assert any(name.startswith(facility_check("no NULL in")) for name in names)
+
+    def test_group_name_city_and_sector_may_be_null(self):
+        assert failed(facility_results_for(valid_facilities())) == set()  # last row has no group, all have no city
+
+
 class TestMain:
     @pytest.fixture
     def run_main(self, monkeypatch):
@@ -696,11 +836,13 @@ class TestMain:
             file: pd.DataFrame | None = None,
             token_table: pd.DataFrame | None = None,
             token_file: pd.DataFrame | None = None,
-            keys: tuple[str, str] = ("features.parquet", "tokens.parquet"),
+            keys: tuple[str, str, str] = ("features.parquet", "tokens.parquet", "facilities.parquet"),
+            facility_table: pd.DataFrame | None = None,
         ) -> tuple[int, list[str]]:
             files = {
                 keys[0]: valid_features() if file is None else file,
                 keys[1]: valid_tokens() if token_file is None else token_file,
+                keys[2]: valid_facilities(),
             }
             read: list[str] = []
 
@@ -711,6 +853,9 @@ class TestMain:
                     features=DuckDBTarget(table, FEATURES_TABLE, con),
                     facility_tokens=DuckDBTarget(
                         valid_tokens() if token_table is None else token_table, TOKENS_TABLE, con
+                    ),
+                    facilities=DuckDBTarget(
+                        valid_facilities() if facility_table is None else facility_table, FACILITIES_TABLE, con
                     ),
                 )
 
@@ -744,10 +889,13 @@ class TestMain:
 
         assert run_main(valid_features(), token_table=tokens, token_file=tokens)[0] == 1
 
-    def test_reads_the_features_file_first_then_the_tokens_file(self, run_main):
+    def test_exit_code_1_on_facility_error(self, run_main):
+        assert run_main(valid_features(), facility_table=valid_facilities().iloc[:2])[0] == 1
+
+    def test_reads_the_features_file_first_then_tokens_then_facilities(self, run_main):
         _, read = run_main(valid_features())
 
-        assert read == ["features.parquet", "tokens.parquet"]
+        assert read == ["features.parquet", "tokens.parquet", "facilities.parquet"]
 
     def test_default_keys(self, monkeypatch):
         read: list[str] = []
@@ -758,17 +906,20 @@ class TestMain:
             yield SimpleNamespace(
                 features=DuckDBTarget(valid_features(), FEATURES_TABLE, con),
                 facility_tokens=DuckDBTarget(valid_tokens(), TOKENS_TABLE, con),
+                facilities=DuckDBTarget(valid_facilities(), FACILITIES_TABLE, con),
             )
 
         def fake_read(key: str) -> pd.DataFrame:
             read.append(key)
-            return valid_features() if key == IMPORT_SOURCE_KEY else valid_tokens()
+            return {
+                IMPORT_SOURCE_KEY: valid_features(), FACILITY_TOKENS_KEY: valid_tokens(), FACILITIES_KEY: valid_facilities()
+            }[key]
 
         monkeypatch.setattr(verify, "open_targets", fake_targets)
         monkeypatch.setattr(verify, "read_import_file", fake_read)
 
         assert verify.main().exit_code == 0
-        assert read == [IMPORT_SOURCE_KEY, FACILITY_TOKENS_KEY]
+        assert read == [IMPORT_SOURCE_KEY, FACILITY_TOKENS_KEY, FACILITIES_KEY]
 
     def test_counts_the_checks_of_both_tables(self, run_main, monkeypatch):
         counted: list[int] = []
@@ -779,7 +930,13 @@ class TestMain:
 
         con = duckdb.connect()
         features = DuckDBTarget(valid_features(), FEATURES_TABLE, con)
-        expected = len(verify.run(features, valid_features())) + len(
-            verify.run_tokens(DuckDBTarget(valid_tokens(), TOKENS_TABLE, con), valid_tokens(), features.table_sql)
+        facilities = DuckDBTarget(valid_facilities(), FACILITIES_TABLE, con)
+        expected = (
+            len(verify.run(features, valid_features()))
+            + len(verify.run_tokens(
+                DuckDBTarget(valid_tokens(), TOKENS_TABLE, con), valid_tokens(), features.table_sql,
+                facilities.table_sql,
+            ))
+            + len(verify.run_facilities(facilities, valid_facilities()))
         )
         assert counted == [expected]

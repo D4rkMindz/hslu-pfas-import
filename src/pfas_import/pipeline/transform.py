@@ -2,7 +2,7 @@
 
 - compares the hash of the raw file with the ingestion state
 - if it changed, keeps France, extracts the features and the facility tokens and writes them to
-  import/last_import.parquet and import/last_facility_tokens.parquet
+  import/last_import.parquet, import/last_facility_tokens.parquet and import/last_facilities.parquet
 """
 import logging
 import time
@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from pfas_import.domain.change import ChangePolicy
 from pfas_import.domain.features import transform_all
-from pfas_import.repository.files import FACILITY_TOKENS_KEY, DatasetFiles
+from pfas_import.repository.files import FACILITIES_KEY, FACILITY_TOKENS_KEY, DatasetFiles
 from pfas_import.repository.ingestion_state import IngestionStateRepository
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,7 @@ def run(
     target_file: str,
     policy: ChangePolicy | None = None,
     tokens_file: str = FACILITY_TOKENS_KEY,
+    facilities_file: str = FACILITIES_KEY,
 ) -> TransformResult:
     """Read, transform and write the latest downloaded dataset."""
     policy = policy or ChangePolicy()
@@ -75,6 +76,7 @@ def run(
 
     files.write_import(target_file, feature_df)
     files.write_import(tokens_file, tokens_df)
+    files.write_import(facilities_file, output.facilities)
 
     logger.info(
         "========== process_dataset finished successfully: "

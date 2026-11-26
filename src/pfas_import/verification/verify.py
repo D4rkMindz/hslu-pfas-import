@@ -1,7 +1,7 @@
-"""`pfas_import verify`: checks that the published feature table and facility token table are complete
+"""`pfas_import verify`: checks that the published feature, facility token and facility tables are complete
 and plausible.
 
-Runs on its own at any time: it reads the two import files and the two published tables, nothing else.
+Runs on its own at any time: it reads the three import files and the three published tables, nothing else.
 Exit code 1 if an error check fails; warnings are only logged.
 """
 import datetime as dt
@@ -16,7 +16,7 @@ import pandas as pd
 
 from pfas_import.domain.sql_dialect import Dialect
 from pfas_import.repository import factory
-from pfas_import.repository.files import FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY
+from pfas_import.repository.files import FACILITIES_KEY, FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY
 from pfas_import.verification import checks
 from pfas_import.verification.checks import CheckResult, Severity
 
@@ -51,6 +51,7 @@ class VerifyResult:
 class PublishedTables(Protocol):
     features: PublishedTable
     facility_tokens: PublishedTable
+    facilities: PublishedTable
 
 
 def open_targets() -> AbstractContextManager[PublishedTables]:
@@ -94,15 +95,14 @@ def run(target: PublishedTable, expected: pd.DataFrame, today: dt.date | None = 
     return results
 
 
-def run_tokens(target: PublishedTable, expected: pd.DataFrame, features_table_sql: str) -> list[CheckResult]:
-    """All checks of the facility token table `target` against its import file content `expected`."""
-    label = checks.TOKEN_LABEL
+def _reconcile(target: PublishedTable, expected: pd.DataFrame, label: str, schema: Any) -> list[CheckResult]:
+    """Existence, schema and reconciliation checks of a label-prefixed table against its import file."""
     table_columns = target.columns()
     if not table_columns:
         return [CheckResult(f"{label}published table exists", Severity.ERROR, 1, f"{target.name} not found")]
 
     results = [CheckResult(f"{label}published table exists", Severity.ERROR, 0)]
-    results += checks.check_token_schema(table_columns)
+    results += schema(table_columns)
 
     file_columns = [str(c) for c in expected.columns]
     common = [c for c in file_columns if c in table_columns]
@@ -115,8 +115,32 @@ def run_tokens(target: PublishedTable, expected: pd.DataFrame, features_table_sq
         checks.table_aggregates(row, common, numeric),
         label=label,
     )
+    return results
 
-    rules_sql = checks.token_rule_checks_sql(target.table_sql, features_table_sql, table_columns, target.dialect)
+
+def run_tokens(
+    target: PublishedTable, expected: pd.DataFrame, features_table_sql: str, facilities_table_sql: str
+) -> list[CheckResult]:
+    """All checks of the facility token table `target` against its import file content `expected`."""
+    results = _reconcile(target, expected, checks.TOKEN_LABEL, checks.check_token_schema)
+    if len(results) == 1:
+        return results
+
+    rules_sql = checks.token_rule_checks_sql(
+        target.table_sql, features_table_sql, facilities_table_sql, target.columns(), target.dialect
+    )
+    if rules_sql:
+        results += checks.rule_results(target.query(rules_sql))
+    return results
+
+
+def run_facilities(target: PublishedTable, expected: pd.DataFrame) -> list[CheckResult]:
+    """All checks of the facility table `target` against its import file content `expected`."""
+    results = _reconcile(target, expected, checks.FACILITY_LABEL, checks.check_facility_schema)
+    if len(results) == 1:
+        return results
+
+    rules_sql = checks.facility_rule_checks_sql(target.table_sql, target.columns(), target.dialect)
     if rules_sql:
         results += checks.rule_results(target.query(rules_sql))
     return results
@@ -151,7 +175,7 @@ def print_sql(today: dt.date | None = None) -> int:
     logging.disable(logging.INFO)
 
     with open_targets() as published:
-        features, tokens = published.features, published.facility_tokens
+        features, tokens, facilities = published.features, published.facility_tokens, published.facilities
         # The rule checks depend on the columns (tier-2 prefixes), so they are read from the table.
         columns = features.columns()
         if not columns:
@@ -163,19 +187,28 @@ def print_sql(today: dt.date | None = None) -> int:
         if not token_columns:
             logger.error("%s not found", tokens.name)
             return 1
-        print(checks.token_rule_checks_sql(tokens.table_sql, features.table_sql, token_columns, tokens.dialect) + ";")
+        print(checks.token_rule_checks_sql(
+            tokens.table_sql, features.table_sql, facilities.table_sql, token_columns, tokens.dialect
+        ) + ";")
+
+        facility_columns = facilities.columns()
+        if not facility_columns:
+            logger.error("%s not found", facilities.name)
+            return 1
+        print(checks.facility_rule_checks_sql(facilities.table_sql, facility_columns, facilities.dialect) + ";")
         return 0
 
 
 def main(
     source_file: str = IMPORT_SOURCE_KEY,
     tokens_file: str = FACILITY_TOKENS_KEY,
+    facilities_file: str = FACILITIES_KEY,
     today: dt.date | None = None,
 ) -> VerifyResult:
     started_at = time.monotonic()
 
     with open_targets() as published:
-        features, tokens = published.features, published.facility_tokens
+        features, tokens, facilities = published.features, published.facility_tokens, published.facilities
 
         expected = read_import_file(source_file)
         logger.info("Verifying %s against %s (%s rows)", features.name, source_file, len(expected))
@@ -183,7 +216,11 @@ def main(
 
         expected_tokens = read_import_file(tokens_file)
         logger.info("Verifying %s against %s (%s rows)", tokens.name, tokens_file, len(expected_tokens))
-        results += run_tokens(tokens, expected_tokens, features.table_sql)
+        results += run_tokens(tokens, expected_tokens, features.table_sql, facilities.table_sql)
+
+        expected_facilities = read_import_file(facilities_file)
+        logger.info("Verifying %s against %s (%s rows)", facilities.name, facilities_file, len(expected_facilities))
+        results += run_facilities(facilities, expected_facilities)
 
     errors, warnings = report(results)
     logger.info("Verification finished in %.1f s", time.monotonic() - started_at)

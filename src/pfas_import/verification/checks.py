@@ -31,7 +31,7 @@ NOT_NULL_COLUMNS: tuple[str, ...] = (
 
 # Facility tokens: the nearest facilities per measurement location, joined to the features on location_id.
 TOKEN_COLUMNS: tuple[str, ...] = (
-    "location_id", "rank", "source_group", "category", "type", "distance_km", "bearing_sin", "bearing_cos",
+    "location_id", "facility_id", "rank", "source_group", "category", "type", "distance_km", "bearing_sin", "bearing_cos",
 )
 TOKEN_NOT_NULL_COLUMNS: tuple[str, ...] = TOKEN_COLUMNS
 MAX_TOKEN_RANK = 32
@@ -39,6 +39,13 @@ MAX_TOKEN_DISTANCE_KM = 100
 # Bearings are stored as float32, so sin/cos may exceed 1 by a rounding error.
 UNIT_TOLERANCE = 1e-6
 TOKEN_LABEL = "facility tokens: "
+
+# Facilities: one row per facility, `facility_id` = 0..n-1. `source_group`, `name`, `city` and `sector` may be NULL.
+FACILITY_COLUMNS: tuple[str, ...] = (
+    "facility_id", "lat", "lon", "source_group", "category", "type", "sector", "name", "city",
+)
+FACILITY_NOT_NULL_COLUMNS: tuple[str, ...] = ("facility_id", "lat", "lon", "category", "type")
+FACILITY_LABEL = "facilities: "
 
 # Tier-1 source categories. Tier-2 prefixes (presumptive sectors) depend on the data.
 TIER1_PREFIXES: tuple[str, ...] = ("producer", "user", "presumptive")
@@ -448,8 +455,11 @@ def check_token_schema(columns: Sequence[str]) -> list[CheckResult]:
     ]
 
 
-def token_rule_checks_sql(table: str, features_table: str, columns: Sequence[str], dialect: Dialect) -> str:
-    """Rule checks of the facility token table; `features_table` is the published feature table.
+def token_rule_checks_sql(
+    table: str, features_table: str, facilities_table: str, columns: Sequence[str], dialect: Dialect
+) -> str:
+    """Rule checks of the facility token table; `features_table` and `facilities_table` are the published
+    tables of the same publication.
 
     Same result shape as `rule_checks_sql`. Checks only the columns that exist; the schema check
     reports the missing ones.
@@ -527,9 +537,73 @@ def token_rule_checks_sql(table: str, features_table: str, columns: Sequence[str
         )
         add("every location_id exists in the feature table", _count("known_id IS NULL"), source=joined)
 
+    if "facility_id" in present:
+        # LEFT JOIN, so a token whose facility is missing shows up as NULL on the facility side.
+        compared = [c for c in ("source_group", "category", "type") if c in present]
+        pairs = "".join(f",\n        t.{q(c)} AS token_{c}, f.{q(c)} AS facility_{c}" for c in compared)
+        joined = (
+            f"(SELECT f.{q('facility_id')} AS known_id{pairs}\n"
+            f"      FROM {table} AS t\n"
+            f"      LEFT JOIN {facilities_table} AS f ON t.{q('facility_id')} = f.{q('facility_id')}) AS token_facilities"
+        )
+        add("every facility_id exists in the facility table", _count("known_id IS NULL"), source=joined)
+        if len(compared) == 3:
+            # Token rows only: a facility may have no group (presumptive without sector and type), a token never.
+            differs = " OR ".join(
+                f"(known_id IS NOT NULL AND (facility_{c} IS NULL OR token_{c} <> facility_{c}))" for c in compared
+            )
+            add("source_group, category and type equal those of the facility", _count(differs), source=joined)
+
     if not selects:
         return ""
     return _union(selects)
+
+
+def check_facility_schema(columns: Sequence[str]) -> list[CheckResult]:
+    missing = [c for c in FACILITY_COLUMNS if c not in set(columns)]
+    return [
+        CheckResult(
+            f"{FACILITY_LABEL}schema: all facility columns are present",
+            Severity.ERROR,
+            len(missing),
+            "missing: " + ", ".join(missing) if missing else "",
+        )
+    ]
+
+
+def facility_rule_checks_sql(table: str, columns: Sequence[str], dialect: Dialect) -> str:
+    """Rule checks of the facility table, same result shape as `rule_checks_sql`."""
+    q = dialect.quote
+    present = set(columns)
+    selects: list[tuple[str, Severity, str, str, str]] = []
+
+    def add(check: str, failures: str) -> None:
+        selects.append((f"{FACILITY_LABEL}{check}", Severity.ERROR, failures, table, "''"))
+
+    not_null = [c for c in FACILITY_NOT_NULL_COLUMNS if c in present]
+    if not_null:
+        add(f"no NULL in {', '.join(not_null)}", _count(" OR ".join(f"{q(c)} IS NULL" for c in not_null)))
+
+    if "facility_id" in present:
+        fid = q("facility_id")
+        add(
+            "facility_id is unique and consecutive from 0",
+            f"CASE WHEN COUNT(DISTINCT {fid}) = COUNT(*) AND MIN({fid}) = 0 AND MAX({fid}) = COUNT(*) - 1 "
+            "THEN 0 ELSE 1 END",
+        )
+
+    if {"lat", "lon"} <= present:
+        lat, lon = q("lat"), q("lon")
+        add(
+            f"coordinates in mainland France (lat {MAINLAND_LAT[0]}..{MAINLAND_LAT[1]}, "
+            f"lon {MAINLAND_LON[0]}..{MAINLAND_LON[1]})",
+            _count(
+                f"{lat} < {MAINLAND_LAT[0]} OR {lat} > {MAINLAND_LAT[1]} "
+                f"OR {lon} < {MAINLAND_LON[0]} OR {lon} > {MAINLAND_LON[1]}"
+            ),
+        )
+
+    return _union(selects) if selects else ""
 
 
 def rule_results(rows: Iterable[Sequence[Any]]) -> list[CheckResult]:

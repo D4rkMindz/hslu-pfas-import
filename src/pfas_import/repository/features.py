@@ -1,5 +1,5 @@
-"""The published tables, in the feature store TARGET selects: the feature table and the facility tokens.
-Both are the contract with the data science project `pfas_trace`, which joins them on `location_id`."""
+"""The published tables, in the feature store TARGET selects: the features, the facility tokens and the facilities.
+All are the contract with the data science project `pfas_trace`, which joins them on `location_id` and `facility_id`."""
 from collections.abc import Sequence
 from typing import Any
 
@@ -11,6 +11,7 @@ from pfas_import.storage.base import FeatureStore
 
 FEATURE_TABLE: str = "pfas_features"
 FACILITY_TOKENS_TABLE: str = "pfas_facility_tokens"
+FACILITIES_TABLE: str = "pfas_facilities"
 
 
 class FeatureRepository:

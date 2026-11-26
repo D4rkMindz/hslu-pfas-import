@@ -38,6 +38,7 @@ One row per (`location_id`, `rank`): the 32 nearest facilities of a measurement 
 | Column | Type | Meaning |
 |---|---|---|
 | `location_id` | integer | location in `pfas_features` |
+| `facility_id` | integer | facility in `pfas_facilities` |
 | `rank` | integer | 1 = nearest, consecutive, sorted by distance |
 | `source_group` | string | `producer`, `user` or the tier-2 prefix of a presumptive facility (same vocabulary as the feature prefixes, without the aggregate `presumptive`) |
 | `category` | string | source category: `PFAS production facility`, `Known PFAS user`, `Presumptive` |
@@ -45,9 +46,26 @@ One row per (`location_id`, `rank`): the 32 nearest facilities of a measurement 
 | `distance_km` | float | haversine distance in km, 0..100 |
 | `bearing_sin`, `bearing_cos` | float | initial bearing from the measurement location to the facility, clockwise from north |
 
-`pfas_import verify` checks both tables: reconciliation against the import files, the value rules,
-`year` = year of `date`, unique and consecutive ranks sorted by distance, and that every token
-`location_id` exists in `pfas_features`.
+## pfas_facilities
+
+One row per facility with valid coordinates in mainland France (the same filter as the features), written
+to `last_facilities.parquet`. `facility_id` and `location_id` are only stable within one publication, so
+always join tables of the same publication.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `facility_id` | integer | dense 0..n-1 in the sort order (`lat`, `lon`, `source_group`, `category`, `type`) |
+| `lat`, `lon` | float | coordinates |
+| `source_group` | string | `producer`, `user` or the tier-2 prefix; NULL for a presumptive facility without sector and type |
+| `category` | string | `PFAS production facility`, `Known PFAS user`, `Presumptive` |
+| `type`, `sector` | string | source columns, stripped |
+| `name`, `city` | string | source columns, nullable |
+
+`pfas_import verify` checks all three tables: reconciliation against the import files, the value rules,
+`year` = year of `date`, unique and consecutive ranks sorted by distance, that every token `location_id`
+exists in `pfas_features`, that every token `facility_id` exists in `pfas_facilities` with the same
+`source_group`, `category` and `type`, and that `facility_id` is unique and consecutive from 0 with
+coordinates inside mainland France.
 
 ## Related findings outside the transform
 

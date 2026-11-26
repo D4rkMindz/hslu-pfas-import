@@ -9,6 +9,8 @@ RAW_SOURCE_KEY: str = "last_download.parquet"
 IMPORT_SOURCE_KEY: str = "last_import.parquet"
 # The facility tokens of the same transform run, published as their own table.
 FACILITY_TOKENS_KEY: str = "last_facility_tokens.parquet"
+# The facilities the tokens point to (`facility_id`), published as their own table.
+FACILITIES_KEY: str = "last_facilities.parquet"
 
 
 class DatasetFiles:
