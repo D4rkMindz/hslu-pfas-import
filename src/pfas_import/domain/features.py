@@ -129,7 +129,7 @@ def _get_measurement_coordinates(
     return valid_measurements, measurement_coords
 
 
-def _presumptive_with_groups(df: pd.DataFrame) -> pd.DataFrame:
+def _presumptive_with_groups(df: pd.DataFrame, keep_ungrouped: bool = False) -> pd.DataFrame:
     """Presumptive sources with their tier-2 source group in `_source_group`; rows without one are dropped."""
     presumptive_df: pd.DataFrame = df.loc[
         df["category"] == PRESUMPTIVE_CATEGORY
@@ -152,6 +152,8 @@ def _presumptive_with_groups(df: pd.DataFrame) -> pd.DataFrame:
 
     presumptive_df["_source_group"] = sectors.fillna(source_types)
 
+    if keep_ungrouped:
+        return presumptive_df
     return presumptive_df.loc[
         presumptive_df["_source_group"].notna()
     ]
@@ -234,9 +236,12 @@ def facilities_table(mainland_df: pd.DataFrame) -> pd.DataFrame:
     tier1 = df.loc[df["category"].isin(list(TIER1_GROUPS))].copy()
     tier1["source_group"] = tier1["category"].map(TIER1_GROUPS)
 
-    presumptive = _presumptive_with_groups(df)
-    prefix_of = {group: prefix for prefix, group in _tier2_prefixes(presumptive).items()}
-    presumptive["source_group"] = presumptive["_source_group"].astype(str).map(prefix_of)
+    # Presumptive facilities without sector and type stay (source_group NA): they count in `presumptive_*`.
+    presumptive = _presumptive_with_groups(df, keep_ungrouped=True)
+    prefix_of = {group: prefix for prefix, group in _tier2_prefixes(presumptive.dropna(subset=["_source_group"])).items()}
+    presumptive["source_group"] = presumptive["_source_group"].map(
+        lambda group: prefix_of.get(str(group)) if pd.notna(group) else pd.NA
+    )
 
     facilities = pd.concat([tier1, presumptive], ignore_index=True)
     facilities["lat"] = pd.to_numeric(facilities["lat"], errors="coerce")
@@ -278,18 +283,19 @@ class FacilityIndex:
     @classmethod
     def build(cls, facilities: pd.DataFrame) -> FacilityIndex:
         group = facilities["source_group"]
-        presumptive = facilities.loc[facilities["category"] == PRESUMPTIVE_CATEGORY]
+        all_presumptive = facilities.loc[facilities["category"] == PRESUMPTIVE_CATEGORY]
+        presumptive = all_presumptive.loc[all_presumptive["source_group"].notna()]
         trees: dict[str, BallTree | None] = {
             "producer": _tree(facilities.loc[group == "producer"]),
             "user": _tree(facilities.loc[group == "user"]),
-            "presumptive": _tree(presumptive),
+            "presumptive": _tree(all_presumptive),
         }
         # Tier-2 columns follow the sorted source-group names, as before; a group is its sector, else its type.
         names = presumptive["sector"].fillna(presumptive["type"].mask(presumptive["type"] == "", pd.NA))
         by_prefix = dict(zip(presumptive["source_group"], names))
         for prefix in sorted(by_prefix, key=lambda p: str(by_prefix[p])):
             trees[prefix] = _tree(presumptive.loc[presumptive["source_group"] == prefix])
-        return cls(facilities=facilities, _trees=trees, _all_tree=_tree(facilities))
+        return cls(facilities=facilities, _trees=trees, _all_tree=_tree(facilities.loc[group.notna()]))
 
     def features(self, points: pd.DataFrame) -> pd.DataFrame:
         """Nearest-source distance and band counts per source group, one row per point (same index)."""
@@ -331,7 +337,7 @@ class FacilityIndex:
         if self._all_tree is None or points.empty:
             return empty
 
-        facilities = self.facilities
+        facilities = self.facilities.loc[self.facilities["source_group"].notna()].reset_index(drop=True)
         facility_rad = np.radians(facilities[["lat", "lon"]].to_numpy(dtype=np.float64))
         point_rad = np.radians(points[["lat", "lon"]].to_numpy(dtype=np.float64))
         k = min(K_FACILITIES, len(facilities))

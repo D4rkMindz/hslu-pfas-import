@@ -67,3 +67,28 @@ def test_single_point_query_is_fast():
         index.tokens(point, np.array([0]))
         times.append(time.perf_counter() - start)
     assert sorted(times)[10] < 0.005
+
+
+def test_features_match_the_pre_facility_index_implementation(tmp_path):
+    """Presumptive facilities without sector and type still count in `presumptive_*` (and only there)."""
+    import importlib.util
+    import subprocess
+
+    old_file = tmp_path / "old_features.py"
+    old_file.write_text(subprocess.run(
+        ["git", "show", "50b7a55:src/pfas_import/domain/features.py"], capture_output=True, text=True, check=True,
+    ).stdout)
+    spec = importlib.util.spec_from_file_location("old_features", old_file)
+    old = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(old)
+
+    raw_df = pd.concat(
+        [dataset(), raw(facility(PRESUMPTIVE, 48.5, 2.5, type=None, sector=None))], ignore_index=True
+    )
+    new_out = transform_all(raw_df)
+    pd.testing.assert_frame_equal(new_out.features, old.transform_all(raw_df).features)
+    assert new_out.facilities["source_group"].isna().sum() == 1
+    assert new_out.facilities["facility_id"].tolist() == list(range(len(new_out.facilities)))
+    assert new_out.facility_tokens["facility_id"].isin(
+        new_out.facilities.dropna(subset=["source_group"])["facility_id"]
+    ).all()
