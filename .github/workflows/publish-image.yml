@@ -1,7 +1,8 @@
 name: Publish image
 
 # Publishes the image the Kestra flows run in to ghcr.io/d4rkmindz/hslu-pfas-import (tags: latest and the commit SHA).
-# atc (the standalone Kestra on srv67) pulls it; local runs keep using the image built by docker compose.
+# Optional: a self-hosted Kestra runs the flows with it (KV store: IMAGE=ghcr.io/d4rkmindz/hslu-pfas-import,
+# PULL_POLICY=ALWAYS). Local runs (`make setup`) keep using the image built by docker compose.
 on:
   # After the CI workflow passed on main
   workflow_run:
@@ -37,7 +38,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          # srv67 is x86
+          # the self-hosted server is x86
           platforms: linux/amd64
           push: true
           tags: |
