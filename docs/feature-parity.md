@@ -1,7 +1,7 @@
 # Feature extraction for hslu-datascience-project
 
 Since 2026-11-20 this pipeline is the only feature extractor. The data science project
-(`D4rkMindz/pfas-trace`, package `pfas_trace`) has no transform of its own any more:
+([`D4rkMindz/pfas-trace`](https://github.com/D4rkMindz/pfas-trace), package `pfas_trace`) has no transform of its own any more:
 
 - `FEATURE_STORAGE=bigquery`: it reads the published tables `pfas_import.pfas_features` and
   `pfas_import.pfas_facility_tokens`.
