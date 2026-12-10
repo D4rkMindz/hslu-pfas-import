@@ -9,6 +9,8 @@ services:
     image: pfas-import
     container_name: pfas-import
     restart: "no" # run only on command (controlled by kestra)
+    # `make up` starts this container too: print the usage and exit 0 instead of failing without a command
+    command: ["--help"]
     env_file:
       - .env
       - .env.docker

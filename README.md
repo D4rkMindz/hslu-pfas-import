@@ -573,16 +573,11 @@ location_id` for `pfas_features`, and one partition per year from 2010 to 2026.
 ## Linting
 
 This project uses [ruff](https://docs.astral.sh/ruff/) as linter.
-Ruff can either run once or in the background (with and without fixing errors)
 
 ```shell
-make lint
-# or
-uv run ruff check
+make lint-ci  # check once, as the CI does (uv run ruff check)
+make lint     # keeps running until Ctrl+C: checks on every change and fixes what it can (--watch --fix)
 ```
-
-`--fix`: automatically fixes errors (that can be fixed)
-`--watch`: run in the background on change
 
 ## Testing
 
