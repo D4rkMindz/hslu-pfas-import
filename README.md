@@ -397,7 +397,8 @@ versions in the buckets (`source_sha256` in `pfas_publications` identifies the o
 | since 2024, drinking water, joined to the 5 nearest facilities | 87.0 MiB   | 66.4 MiB   |
 | everything (`pfas_trace`)                              | 526.2 MiB          | 527.3 MiB  |
 
-The dry run counts partitions only; clustering lowers the bytes billed further when the query runs.
+The dry run counts partitions only; clustering lowers the bytes billed further when the query runs. Measured before
+the `publication_date` column was added, which adds 8 bytes per row (5.6 MiB in all; `pfas_features` is now 532.9 MiB).
 
 A load job can't change the layout of an existing table, so `load` drops a table whose layout differs and creates it
 again (once, after a layout change; that one replacement is not atomic).
@@ -478,7 +479,7 @@ Every check prints one line: `PASS`, `WARN` (a warning, never fails) or `FAIL` (
 investigation, nothing is rolled back. In Kestra, the task also has the outputs `checks`, `passed`, `warnings` and
 `errors`.
 
-Expected output (source downloaded 2026-12-10, 730,636 rows, 92 columns; the counts change with the monthly source):
+Expected output (source downloaded 2026-12-10, 730,636 rows, 93 columns; the counts change with the monthly source):
 
 ```text
 PASS  published table exists
@@ -490,10 +491,18 @@ PASS  producer: nearest distance agrees with the band counts
 ...
 PASS  matrix is a known value
 WARN  rows are unique without pfas_sum (the label)  (28522: 15819 groups, 9372 with different pfas_sum)
-PASS  facility tokens: published table exists
+PASS  every location_id exists in the location table
+PASS  history: published table exists
 ...
-PASS  facility tokens: every location_id exists in the feature table
-91 of 92 checks passed, 1 warnings, 0 errors
+PASS  facility tokens: every facility_id exists in the facility table
+...
+PASS  facilities: facility_id is unique
+...
+PASS  locations: history: reconciliation: publication_date equals the import file
+PASS  publications: published table exists
+PASS  publications: the publication of the import files is recorded
+PASS  publications: feature columns equal the previous publication  (no previous publication)
+142 of 143 checks passed, 1 warnings, 0 errors
 ```
 
 The warning is expected: the source has separate analyses (their per-compound values differ) at the same place and
@@ -625,28 +634,53 @@ publication, read from the history.
 
 ## Evidence from a cloud run
 
-Screenshots of 2026-12-10, against the GCP project `pfas-trace` (the local Kestra 1.1 with `TARGET=cloud`; the server
-atc.darker.dev runs the same flows).
+Screenshots of 2026-12-10, against the GCP project `pfas-trace`. The Kestra runs are from the server atc.darker.dev
+(Kestra 2.0, namespace `pfas-import.demo`, image `ghcr.io/d4rkmindz/hslu-pfas-import:latest`).
 
-The flow `import` with a new source file: `extract`, `transform`, `load` and `verify`, 6 minutes.
+The flow `import`, the first run with the history and the dimensions: `extract`, `transform`, `load` and `verify`,
+4 minutes 21 seconds. `extract` found no publication in `pfas_publications` yet, so `transform` and `load` ran.
 
 ![Kestra execution of import](docs/evidence/kestra-run-gantt.png)
 
-The `verify` log of that run: 91 of 92 checks passed, the one warning is the expected duplicate rows (see above).
+The end of the `verify` log of that run: the history of every table, the publication record and the column check
+(no previous publication yet). 142 of 143 checks passed; the one warning is the expected duplicate rows (see above).
 
 ![verify log](docs/evidence/kestra-verify-log.png)
 
-`pfas_features` in BigQuery: partitioned by year on `date`, clustered by `matrix, location_id`, 730,636 rows in 17
-partitions.
+The tables after that run (`bq ls pfas_import`, and the partitions from `INFORMATION_SCHEMA.PARTITIONS`):
+
+```text
+            tableId              Type   Time Partitioning               Clustered Fields
+  pfas_facilities                TABLE
+  pfas_facilities_history        TABLE  DAY (field: publication_date)
+  pfas_facility_tokens           TABLE                                  location_id
+  pfas_facility_tokens_history   TABLE  DAY (field: publication_date)   location_id
+  pfas_features                  TABLE  YEAR (field: date)              matrix, location_id
+  pfas_features_history          TABLE  DAY (field: publication_date)   matrix, location_id
+  pfas_locations                 TABLE
+  pfas_locations_history         TABLE  DAY (field: publication_date)
+  pfas_publications              TABLE
+
+  table_name                     partition_id   total_rows    MiB
+  pfas_facilities_history        20261210            1,519     0.2
+  pfas_facility_tokens_history   20261210        1,220,321   133.9
+  pfas_features_history          20261210          730,636   532.9
+  pfas_locations_history         20261210           38,991    25.0
+```
+
+`pfas_features` in the BigQuery console: partitioned by year on `date`, clustered by `matrix, location_id`, 730,636
+rows in 17 partitions (taken before the `publication_date` column was added: 527 MB, now 533 MB).
 
 ![BigQuery table details](docs/evidence/bigquery-pfas-features-details.png)
 
 The dry run of "since 2024, drinking water, average per location" from
-[Partitioning and clustering](#partitioning-and-clustering): 5.8 MB of 527 MB.
+[Partitioning and clustering](#partitioning-and-clustering): 5.8 MB of 527 MB (the same 5.8 MB after the
+`publication_date` column was added).
 
 ![BigQuery dry run](docs/evidence/bigquery-dry-run.png)
 
-A run with `download = false` ([reprocessing an old snapshot](#orchestration)): `extract` hashes the raw file in the
+A run with `download = false` ([reprocessing an old snapshot](#orchestration)), on the local Kestra 1.1 with
+`TARGET=cloud` (the server gets the `download` input with the merge to `main`): `extract` hashes the raw file in the
 bucket instead of downloading the source. Here it was the published one, so `transform` and `load` were skipped.
 
 ![extract without download](docs/evidence/kestra-backfill-no-download.png)
@@ -674,7 +708,7 @@ bucket instead of downloading the source. Here it was the published one, so `tra
   history in BigQuery keeps every publication. Reprocessing an older raw file needs it to be among those versions.
 - **`pfas_ingestion_state` is replaced by `pfas_publications`.** A dataset from before (with the single-row table)
   publishes again on its next run, because no publication is recorded yet; the old table is no longer used and can be
-  dropped.
+  dropped (done in `pfas-trace` on 2026-12-10).
 - **A new transform version needs `force`.** Change detection looks at the source file only; after a code change,
   run the flow with `force = true`.
 - **Production depends on one server.** Kestra runs on the server atc.darker.dev, not in GCP: if it is down on the
