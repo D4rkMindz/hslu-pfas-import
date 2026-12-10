@@ -71,7 +71,7 @@ Other columns: `lat`, `lon`, `name`, `city`, `country`, `type`, `sector`, `sourc
 
 | Risk                                                                                     | Handling                                                                 |
 |------------------------------------------------------------------------------------------|--------------------------------------------------------------------------|
-| 27 % of the measurements have no coordinates; 0.8 % no date (9 dates don't parse)        | dropped: no distance can be computed ([Transformations](#transformations)) |
+| 27 % of the measurements have no coordinates; 0.8 % no date (9 dates don't parse)        | dropped: no distance without a place, no time analysis without a date; dates that don't parse are logged as a warning ([Transformations](#transformations)) |
 | Coordinates outside mainland France (overseas departments, broken records)              | mainland France bounding box filter; verify checks every row             |
 | Mixed units: `ng/l` for water, `ng/kg dw`, `ng/kg fw`, `ng/kg` for solids               | kept as a column; models must not mix them; verify warns on unknown units |
 | 71 % of the measurements have `pfas_sum = 0` (nothing detected)                          | kept: a real result and part of the label distribution                   |
@@ -94,9 +94,11 @@ Source: [`docs/architecture/architecture-final.drawio`](docs/architecture/archit
 (`.github/workflows/publish-image.yml`); the server pulls it before every step (`PULL_POLICY=ALWAYS`). The local
 docker compose stack (Kestra 1.1, [Setup](#setup)) is for development: the same flows with the locally built image.
 
-Kestra starts every step as a container. With `TARGET=cloud` the data goes from the source straight into Cloud
-Storage and from there to BigQuery; nothing is stored on the Kestra host on the way. `TARGET=local` runs the same
-steps against SeaweedFS and PostgreSQL (development, midterm).
+Kestra starts every step as a container. With `TARGET=cloud` the download is streamed from the source straight into
+Cloud Storage, never stored on the Kestra host. `transform` and `load` read their input from Cloud Storage into the
+step container's memory; `load` sends the tables to BigQuery as load jobs (the BigQuery client writes each table to a
+temporary Parquet file in the container for the upload). `TARGET=local` runs the same steps against SeaweedFS and
+PostgreSQL (development, midterm).
 
 **Evolution from v0.1**
 
@@ -156,7 +158,7 @@ letter and a number). Set `TARGET=cloud` in `.env` for the cloud pipeline. Run `
 | `cloud`           | GCS buckets `<GCP_PROJECT_ID>-raw`, `<GCP_PROJECT_ID>-import` | BigQuery dataset `BIGQUERY_DATASET` |
 
 Both use the same code: the GCS buckets are reached through GCS's S3-compatible API, like SeaweedFS. In the cloud,
-nothing is stored locally: the download is streamed into the raw bucket, and `transform` reads from it. Kestra and
+the download is never stored locally: it is streamed into the raw bucket, and `transform` reads from it. Kestra and
 the step containers run on the Kestra host: your machine with this setup, the server atc.darker.dev in production
 ([Architecture](#architecture)). To switch, change `TARGET` and run `make setup` again.
 
@@ -301,7 +303,7 @@ frequent run would download the same file and stop after `extract`.
 |---|------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
 | 1 | Read 13 of 21 columns, in batches of 100,000 rows, keeping only mainland France | the free-text columns took ~3 GB RAM and got the task killed; the model doesn't use them. Peak memory is now about 1.5 GB |
 | 2 | Mainland France with Corsica: `country = 'France'` and lat 41.3..51.1, lon -5.2..9.6 | 83 % of all measurements are in France, and `pfas_trace` models France. In the overseas departments the nearest source would be in mainland France, thousands of km away, which says nothing |
-| 3 | Drop measurements without `lat`, `lon` or `date` | no distance without a place; no time analysis without a date                                                                       |
+| 3 | Drop measurements without `lat`, `lon` or a `date` that parses | no distance without a place; no time analysis without a date. One broken date must not stop the monthly run |
 | 4 | Tier 1: for each source category (`producer`, `user`, `presumptive`) the distance to the nearest source in km and the number of sources at 0–5, 5–25 and 25–50 km | the model's hypothesis: contamination falls with the distance to a source and rises with the number of sources nearby. The bands are disjoint, so the counts don't repeat each other |
 | 5 | Tier 2: the same four features per presumptive sector (falls back to `type` without a sector), 17 groups today | sectors differ in how much PFAS they use (e.g. airports with firefighting foam vs. other industry); the model can weigh them separately |
 | 6 | Haversine distances with a BallTree (scikit-learn)                       | coordinates are on a sphere; the tree finds the neighbours in O(n log m) instead of comparing 730,636 measurements with ~1,500 sources pair by pair                |

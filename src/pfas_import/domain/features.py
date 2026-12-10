@@ -83,11 +83,6 @@ def filter_mainland_france(df: pd.DataFrame) -> pd.DataFrame:
     return df.loc[inside]
 
 
-def _clean_invalid_records(df: pd.DataFrame) -> pd.DataFrame:
-    """Remove records without coordinates or measurement dates."""
-    return df.dropna(subset=["lat", "lon", "date"]).copy()
-
-
 def _normalize_feature_name(value: str) -> str:
     """Convert a source-group name into a readable column-name prefix.
 
@@ -223,17 +218,16 @@ def _get_measurement_coordinates(
 
 def _extract_tier1_features(df: pd.DataFrame) -> pd.DataFrame:
     """Extract TierA: proximity to PFAS source categories."""
-    valid_measurement_mask: pd.Series = (
-            (df["category"] == "Measurement")
-            & df[["lat", "lon", "date"]].notna().all(axis=1)
-    )
-    # cleaned_df: pd.DataFrame = _clean_invalid_records(df)
+    measurements: pd.Series = df["category"] == "Measurement"
+    # A date that doesn't parse counts as missing: the row is dropped instead of failing the whole run.
+    has_date: pd.Series = pd.to_datetime(df["date"], errors="coerce").notna()
+    unparseable_dates = int((measurements & df["date"].notna() & ~has_date).sum())
+    if unparseable_dates:
+        logger.warning("Dropping %s measurements with an unparseable date", unparseable_dates)
+
+    valid_measurement_mask: pd.Series = measurements & df[["lat", "lon"]].notna().all(axis=1) & has_date
 
     tier1_feature_df: pd.DataFrame = (
-        # cleaned_df.loc[
-        #     cleaned_df["category"] == "Measurement",
-        #     MEASUREMENT_COLUMNS,
-        # ]
         df.loc[valid_measurement_mask, MEASUREMENT_COLUMNS]
         .copy()
         .reset_index(drop=True)

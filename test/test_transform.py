@@ -30,14 +30,27 @@ class TestNormalizeFeatureName:
         assert name.lower().replace(" ", "_").startswith(prefix)
 
 
-def test_every_column_fits_postgres_identifiers():
-    def record(category, lat, lon, sector=None, date=None):
-        return {
-            "category": category, "country": "France", "lat": lat, "lon": lon, "date": date,
-            "year": int(date[:4]) if date else None, "name": "n", "city": "c",
-            "pfas_sum": 1.0, "matrix": "Groundwater", "unit": "ng/l", "type": "t", "sector": sector,
-        }
+def record(category, lat, lon, sector=None, date=None):
+    return {
+        "category": category, "country": "France", "lat": lat, "lon": lon, "date": date,
+        "year": int(date[:4]) if date else None, "name": "n", "city": "c",
+        "pfas_sum": 1.0, "matrix": "Groundwater", "unit": "ng/l", "type": "t", "sector": sector,
+    }
 
+
+def test_unparseable_date_drops_the_row_instead_of_failing():
+    raw = pd.DataFrame([
+        record("Measurement", 48.85, 2.35, date="2024-01-01"),
+        record("Measurement", 48.86, 2.36, date="2024-13-45"),
+        record("PFAS production facility", 48.9, 2.4),
+    ])
+
+    features = transform(raw)
+
+    assert features["date"].tolist() == [pd.Timestamp("2024-01-01")]
+
+
+def test_every_column_fits_postgres_identifiers():
     raw = pd.DataFrame([
         record("Measurement", 48.85, 2.35, date="2024-01-01"),
         record("PFAS production facility", 48.9, 2.4),
