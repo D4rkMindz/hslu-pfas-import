@@ -4,14 +4,14 @@ description: >-
   One step of the flow `import`: `pfas_import <command>` in the pipeline's container. Holds the task settings
   once for all steps (Kestra 2.0 has no pluginDefaults).
 
-  Configuration: the KV store of this namespace (`make setup` writes it from .env; a self-hosted Kestra has its own) and, for
+  Configuration: the KV store of this namespace (`make setup` writes it from .env; the server atc.darker.dev has its own) and, for
   passwords and keys only, the Kestra secrets PFAS_* (SECRET_PFAS_* in .env.kestra; Kestra masks their values in
   the logs, so user names and access ids are in the KV store). TARGET picks local (SeaweedFS + PostgreSQL) or
   cloud (GCS + BigQuery). The other target's values may be missing: `a ? b : c` only evaluates the chosen branch,
   and the pipeline treats the empty values as "not set".
 
 inputs:
-  # STRING, not SELECT: Kestra 1.1 drops a SELECT input that a Subflow task passes ("isn't declared in the
+  # STRING, not SELECT: Kestra 1.1 (the local stack) drops a SELECT input that a Subflow task passes ("isn't declared in the
   # workflow inputs"). The CLI rejects unknown commands anyway.
   - id: command
     type: STRING

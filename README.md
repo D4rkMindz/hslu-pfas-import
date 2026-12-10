@@ -87,15 +87,22 @@ Other columns: `lat`, `lon`, `name`, `city`, `country`, `type`, `sector`, `sourc
 Source: [`docs/architecture/architecture-final.drawio`](docs/architecture/architecture-final.drawio). Earlier versions:
 [v0.1](docs/architecture/architecture-v0.1.png) (week 3), [v0.2](docs/architecture/architecture-v0.2.png) (week 7).
 
-Kestra runs on the local machine and starts every step as a container. With `TARGET=cloud` (production) the data
-goes from the source straight into Cloud Storage and from there to BigQuery; nothing is stored on the local
-machine on the way. `TARGET=local` runs the same steps against SeaweedFS and PostgreSQL (development, midterm).
+**Where it runs.** Production runs on the server atc.darker.dev, self-hosted by Björn Pfoster: Kestra 2.0 with
+`TARGET=cloud` on the GCP project `pfas-trace`. A sync flow on the server pulls the flows of this repository every
+15 minutes (or when started by hand) into its own namespace. The steps run in the image
+`ghcr.io/d4rkmindz/hslu-pfas-import:latest`, which GitHub Actions builds after CI passes on `main`
+(`.github/workflows/publish-image.yml`); the server pulls it before every step (`PULL_POLICY=ALWAYS`). The local
+docker compose stack (Kestra 1.1, [Setup](#setup)) is for development: the same flows with the locally built image.
+
+Kestra starts every step as a container. With `TARGET=cloud` the data goes from the source straight into Cloud
+Storage and from there to BigQuery; nothing is stored on the Kestra host on the way. `TARGET=local` runs the same
+steps against SeaweedFS and PostgreSQL (development, midterm).
 
 **Evolution from v0.1**
 
 | Topic             | v0.1 (week 3)                         | v0.2 (week 7)                      | Final                                                             | Why                                                                                                         |
 |-------------------|---------------------------------------|------------------------------------|-------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
-| Orchestrator      | "tool tbd"                            | Kestra                             | Kestra, flow `import` with the subflow `step`                     | [ADR 0001](docs/adr/0001-orchestrator.md); one task definition for all four steps                           |
+| Orchestrator      | "tool tbd"                            | Kestra                             | Kestra 2.0 on the server atc.darker.dev; docker compose for development; flow `import` with the subflow `step` | [ADR 0001](docs/adr/0001-orchestrator.md); one task definition for all four steps                           |
 | Schedule          | weekly                                | monthly                            | monthly, missed runs: once                                        | the source publishes about monthly; a weekly run would only find the same file                              |
 | Local object store| MinIO                                 | SeaweedFS                          | SeaweedFS                                                         | S3-compatible and runs in one container (`weed mini`)                                                       |
 | Pipeline code     | one ingestion job                     | one job: download, extract, load   | four steps: extract, transform, load, verify                      | each step can be retried and rerun on its own, and its outputs are visible in Kestra                        |
@@ -136,7 +143,7 @@ letter and a number). Set `TARGET=cloud` in `.env` for the cloud pipeline. Run `
 
 `make setup` is safe to run again, e.g. after changing a value in `.env`. Then open Kestra on
 [localhost:8080](http://localhost:8080) (login: `KESTRA_UI_USER`/`KESTRA_UI_PASSWORD`), flow `import` in the namespace
-`pfas-trace`, and click "Execute" (see [Orchestration](#orchestration)). A run takes about 6 minutes, most of it the download
+`pfas-trace`, and click "Execute" (see [Orchestration](#orchestration)). A run took about 6 minutes on the local stack, most of it the download
 (about 4 minutes if the source is unchanged: transform and load are skipped); then [verify the result](#verify-the-result).
 
 ## Local or cloud: `TARGET`
@@ -150,7 +157,8 @@ letter and a number). Set `TARGET=cloud` in `.env` for the cloud pipeline. Run `
 
 Both use the same code: the GCS buckets are reached through GCS's S3-compatible API, like SeaweedFS. In the cloud,
 nothing is stored locally: the download is streamed into the raw bucket, and `transform` reads from it. Kestra and
-the containers always run locally. To switch, change `TARGET` and run `make setup` again.
+the step containers run on the Kestra host: your machine with this setup, the server atc.darker.dev in production
+([Architecture](#architecture)). To switch, change `TARGET` and run `make setup` again.
 
 ## Cloud (`TARGET=cloud`)
 
@@ -252,7 +260,8 @@ Two flows in the namespace `pfas-trace` (`docker/kestra/files/flows/`): `import`
 `step` reads its settings from the [KV store](https://kestra.io/docs/concepts/kv-store) of its namespace
 (`kv('TARGET')`, `kv('POSTGRES_HOST')`, ...), and passwords and keys from Kestra secrets (`secret('PFAS_...')`).
 `make setup` writes the KV store from `.env`/`.env.docker` (see `scripts/setup.sh`, step `kv`), `make up` the secrets.
-So the same flow runs unchanged on another Kestra instance with its own KV store and secrets. The values are in the
+So the same flows run unchanged on the server atc.darker.dev, which has its own KV store and secrets in its own
+namespace (there, `IMAGE` and `PULL_POLICY=ALWAYS` select the published image). The values are in the
 Kestra UI under Namespaces > `pfas-trace` > KV Store.
 
 # Pipeline
@@ -537,10 +546,10 @@ location_id` for `pfas_features`, and one partition per year from 2010 to 2026.
 
 # Known limitations
 
-- **One Kestra per GCP project.** Every Kestra instance schedules the flow monthly. Two of them with `TARGET=cloud`
-  on the same `GCP_PROJECT_ID` (e.g. a local stack and a self-hosted server) both publish to the same buckets and
-  dataset. The runs replace the tables as a whole, so the result stays consistent, but the work is done twice. Give
-  each stack its own project.
+- **One Kestra per GCP project.** Every Kestra instance schedules the flow monthly, and the concurrency limit only
+  holds within one instance. A local stack with `TARGET=cloud` on `pfas-trace` publishes to the same buckets and
+  dataset as the server atc.darker.dev. The runs replace the tables as a whole, so the result stays consistent, but
+  the work is done twice. For development against the cloud, use another `GCP_PROJECT_ID`.
 - **No transaction across BigQuery tables.** `load` replaces the features, then the facility tokens, then the
   ingestion state. If a later load fails, the two tables are from different runs until the retry or the next run;
   `verify` reports it (the token table no longer equals its import file) and the execution turns red. PostgreSQL
@@ -551,8 +560,9 @@ location_id` for `pfas_features`, and one partition per year from 2010 to 2026.
   the files in the buckets (12 months).
 - **A new transform version needs `force`.** Change detection looks at the source file only; after a code change,
   run the flow with `force = true`.
-- **Kestra runs on the local machine**, not in the cloud: the schedule only fires while it runs (a missed run is
-  made up once, see [Orchestration](#orchestration)).
+- **Production depends on one server.** Kestra runs on the server atc.darker.dev, not in GCP: if it is down on the
+  1st, the run is made up once when it is back ([Orchestration](#orchestration)). A change merged to `main` reaches
+  it with the next flow sync (at most 15 minutes) and the next image build.
 - Service account keys may be blocked by your organisation; see [Credentials](#credentials) for the fallback.
 - Windows only through WSL2.
 

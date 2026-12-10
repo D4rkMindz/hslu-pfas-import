@@ -20,7 +20,7 @@ triggers:
   - id: monthly_schedule
     type: io.kestra.plugin.core.trigger.Schedule
     cron: "@monthly"
-    # Kestra may be down on the 1st (it runs on a laptop): run once when it is back, not once per missed month.
+    # Kestra may be down on the 1st (e.g. the server is restarted): run once when it is back, not once per missed month.
     # The source only serves its current snapshot, so every missed run would ingest the same data.
     recoverMissedSchedules: LAST
 
@@ -29,7 +29,7 @@ tasks:
   # repeat: extract overwrites the download, transform its files, load replaces the tables as a whole.
   - id: extract
     type: io.kestra.plugin.core.flow.Subflow
-    # The namespace this flow runs in (a self-hosted Kestra may sync it into another one)
+    # The namespace this flow runs in (the server atc.darker.dev syncs it into another one)
     namespace: "{{ flow.namespace }}"
     flowId: step
     inputs:
