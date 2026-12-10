@@ -5,6 +5,7 @@ to the code.
 Authenticates via Application Default Credentials: `gcloud auth application-default login` locally, or
 GOOGLE_APPLICATION_CREDENTIALS pointing at a service account key file.
 """
+import datetime as dt
 import logging
 import time
 from collections.abc import Mapping, Sequence
@@ -56,25 +57,36 @@ class BigQueryStore(FeatureStore):
         return [tuple(row.values()) for row in self.client.query(sql, job_config=job_config).result()]
 
     def replace(self, table: str, df: pd.DataFrame, layout: Layout = NO_LAYOUT) -> None:
-        """Replace the table with `df` in one load job, partitioned and clustered as `layout` says.
-
-        WRITE_TRUNCATE only takes effect once the job succeeds, so a failed load leaves the previous
-        table intact - the BigQuery equivalent of the atomic rebuild in `storage/postgres.py`.
-        """
+        """Replace the table with `df` in one load job, partitioned and clustered as `layout` says."""
         destination = self.table_id(table)
-        partitioning = (
-            bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.YEAR, field=layout.partition_by_year)
-            if layout.partition_by_year
-            else None
-        )
+        partitioning = _partitioning(layout)
         self._drop_if_layout_changed(destination, partitioning, layout.cluster_by)
+        self._load(df, destination, _new_table_config(layout))
+
+    def replace_partition(
+        self, table: str, df: pd.DataFrame, column: str, value: dt.date, layout: Layout = NO_LAYOUT
+    ) -> None:
+        """One load job into the partition `table$YYYYMMDD` with WRITE_TRUNCATE: it replaces that
+        partition only, atomically. The first load creates the table with `layout`."""
+        destination = self.table_id(table)
+        try:
+            existing = self.client.get_table(destination)
+        except NotFound:
+            self._load(df, destination, _new_table_config(layout))
+            return
+
+        # The load must name every column of the table: the ones earlier partitions have and `df` lacks
+        # are NULL here, with the table's type (a None column has no type of its own).
+        missing = [field for field in existing.schema if field.name not in df.columns]
+        df = df.assign(**{field.name: None for field in missing})
         job_config = bigquery.LoadJobConfig(
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
-            autodetect=True,
-            time_partitioning=partitioning,
-            clustering_fields=list(layout.cluster_by) or None,
+            schema=[bigquery.SchemaField(f.name, f.field_type, mode=f.mode) for f in missing],
+            schema_update_options=[bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION],
         )
+        self._load(df, f"{destination}${value:%Y%m%d}", job_config)
 
+    def _load(self, df: pd.DataFrame, destination: str, job_config: bigquery.LoadJobConfig) -> None:
         logger.info("Starting BigQuery load: %s rows -> %s", len(df), destination)
         started_at = time.monotonic()
 
@@ -102,3 +114,20 @@ class BigQueryStore(FeatureStore):
 
         logger.warning("Layout of %s changed; dropping it before the load (not atomic this once)", destination)
         self.client.delete_table(destination)
+
+
+def _partitioning(layout: Layout) -> bigquery.TimePartitioning | None:
+    if not layout.partition_by:
+        return None
+    return bigquery.TimePartitioning(type_=layout.partition_unit, field=layout.partition_by)
+
+
+def _new_table_config(layout: Layout) -> bigquery.LoadJobConfig:
+    """WRITE_TRUNCATE only takes effect once the job succeeds, so a failed load leaves the previous table
+    intact - the BigQuery equivalent of the atomic rebuild in `storage/postgres.py`."""
+    return bigquery.LoadJobConfig(
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        autodetect=True,
+        time_partitioning=_partitioning(layout),
+        clustering_fields=list(layout.cluster_by) or None,
+    )

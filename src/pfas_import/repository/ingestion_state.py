@@ -1,6 +1,14 @@
-"""The ingestion state: the hash and key of the last published dataset, one row in the store TARGET selects.
-PostgreSQL for TARGET=local, BigQuery for TARGET=cloud (`repository/factory.py` picks it)."""
+"""The ingestion state: `pfas_publications`, one row per publication (a dimension of the published tables),
+in the store TARGET selects. PostgreSQL for TARGET=local, BigQuery for TARGET=cloud (`repository/factory.py`
+picks it).
+
+A row is the key of a publication (`publication_date`), the hash and key of the raw file it was made from,
+the columns of its feature table and when it was published. `extract` compares the hash of the latest one;
+`verify` compares the feature columns with the previous one.
+"""
+import datetime as dt
 import logging
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Protocol
 
@@ -13,7 +21,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-STATE_TABLE: str = "pfas_ingestion_state"
+STATE_TABLE: str = "pfas_publications"
 
 
 class IngestionStateRepository(Protocol):
@@ -22,10 +30,12 @@ class IngestionStateRepository(Protocol):
         ...
 
     def previous_sha256(self) -> str | None:
-        """The hash of the last successfully ingested dataset."""
+        """The raw file hash of the latest publication."""
         ...
 
-    def save(self, sha256: str, source_key: str) -> None: ...
+    def save(self, publication_date: dt.date, sha256: str, source_key: str, feature_columns: Sequence[str]) -> None:
+        """Record the publication; a second one with the same date replaces the first."""
+        ...
 
 
 def _log_previous(previous: str | None) -> str | None:
@@ -48,12 +58,11 @@ class PostgresIngestionState:
         self.store.execute(
             sql.SQL("""
                 CREATE TABLE IF NOT EXISTS {} (
-                    singleton_id SMALLINT PRIMARY KEY
-                        CHECK (singleton_id = 1),
+                    publication_date DATE PRIMARY KEY,
                     source_sha256 CHAR(64) NOT NULL,
-                    source_s3_key TEXT NOT NULL,
-                    last_ingested_at TIMESTAMPTZ NOT NULL
-                        DEFAULT CURRENT_TIMESTAMP
+                    source_key TEXT NOT NULL,
+                    feature_columns TEXT NOT NULL,
+                    published_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
             """).format(self.table)
         )
@@ -64,36 +73,37 @@ class PostgresIngestionState:
         with self.store.transaction():
             self._ensure_table()
             row = self.store.execute(
-                sql.SQL("SELECT source_sha256 FROM {} WHERE singleton_id = 1").format(self.table)
+                sql.SQL("SELECT source_sha256 FROM {} ORDER BY publication_date DESC LIMIT 1").format(self.table)
             ).fetchone()
 
         return _log_previous(row[0].strip() if row and row[0] else None)
 
-    def save(self, sha256: str, source_key: str) -> None:
-        logger.info("Updating ingestion state")
+    def save(self, publication_date: dt.date, sha256: str, source_key: str, feature_columns: Sequence[str]) -> None:
+        logger.info("Recording publication %s", publication_date)
 
         with self.store.transaction():
             self._ensure_table()
             self.store.execute(
                 sql.SQL("""
-                    INSERT INTO {} (singleton_id, source_sha256, source_s3_key, last_ingested_at)
-                    VALUES (1, %s, %s, NOW())
-                    ON CONFLICT (singleton_id)
+                    INSERT INTO {} (publication_date, source_sha256, source_key, feature_columns, published_at)
+                    VALUES (%s, %s, %s, %s, NOW())
+                    ON CONFLICT (publication_date)
                     DO UPDATE SET
                         source_sha256 = EXCLUDED.source_sha256,
-                        source_s3_key = EXCLUDED.source_s3_key,
-                        last_ingested_at = EXCLUDED.last_ingested_at
+                        source_key = EXCLUDED.source_key,
+                        feature_columns = EXCLUDED.feature_columns,
+                        published_at = EXCLUDED.published_at
                 """).format(self.table),
-                (sha256, source_key),
+                (publication_date, sha256, source_key, ",".join(feature_columns)),
             )
 
 
 class BigQueryIngestionState:
     """Same columns as in PostgreSQL. The table is created on the first `save`.
 
-    BigQuery has no transaction spanning the feature table and this one: `load` replaces the features first
-    and saves the state after. If saving fails, the next run sees the old hash and publishes again, which
-    is safe because the publication replaces the whole table.
+    BigQuery has no transaction spanning the published tables and this one: `load` publishes the tables
+    first and saves the state last. If a step in between fails, the next run sees the old hash and
+    publishes again, which is safe because it replaces the same publication.
     """
 
     def __init__(self, store: BigQueryStore, table: str = STATE_TABLE):
@@ -109,18 +119,38 @@ class BigQueryIngestionState:
         if not self.store.columns(self.table):
             return _log_previous(None)
 
-        rows = self.store.query(f"SELECT source_sha256 FROM {self.store.table_sql(self.table)} LIMIT 1")
+        rows = self.store.query(
+            f"SELECT source_sha256 FROM {self.store.table_sql(self.table)} ORDER BY publication_date DESC LIMIT 1"
+        )
         return _log_previous(rows[0][0] if rows and rows[0][0] else None)
 
-    def save(self, sha256: str, source_key: str) -> None:
-        logger.info("Updating ingestion state")
+    def save(self, publication_date: dt.date, sha256: str, source_key: str, feature_columns: Sequence[str]) -> None:
+        logger.info("Recording publication %s", publication_date)
 
-        # One statement: the table holds the new row or, if the job fails, still the previous one.
+        table = self.store.table_sql(self.table)
+        # One script; the MERGE is atomic: the table holds the new row or, if the job fails, the rows before.
         self.store.query(
             f"""
-            CREATE OR REPLACE TABLE {self.store.table_sql(self.table)} AS
-            SELECT @sha256 AS source_sha256, @source_key AS source_s3_key,
-                   CURRENT_TIMESTAMP() AS last_ingested_at
+            CREATE TABLE IF NOT EXISTS {table} (
+                publication_date DATE NOT NULL, source_sha256 STRING NOT NULL, source_key STRING NOT NULL,
+                feature_columns STRING NOT NULL, published_at TIMESTAMP NOT NULL
+            );
+            MERGE {table} AS publications
+            USING (
+                SELECT DATE(@publication_date) AS publication_date, @sha256 AS source_sha256,
+                       @source_key AS source_key, @feature_columns AS feature_columns,
+                       CURRENT_TIMESTAMP() AS published_at
+            ) AS publication
+            ON publications.publication_date = publication.publication_date
+            WHEN MATCHED THEN UPDATE SET
+                source_sha256 = publication.source_sha256, source_key = publication.source_key,
+                feature_columns = publication.feature_columns, published_at = publication.published_at
+            WHEN NOT MATCHED THEN INSERT ROW
             """,
-            {"sha256": sha256, "source_key": source_key},
+            {
+                "publication_date": publication_date.isoformat(),
+                "sha256": sha256,
+                "source_key": source_key,
+                "feature_columns": ",".join(feature_columns),
+            },
         )

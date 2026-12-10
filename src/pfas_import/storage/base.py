@@ -1,9 +1,10 @@
 """The contract of a feature store: where `pipeline/load.py` publishes the features and
 `verification/verify.py` reads them back. `repository/factory.py` picks the backend (TARGET)."""
+import datetime as dt
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 
@@ -15,7 +16,8 @@ class Layout:
     """How BigQuery stores a table, chosen from its expected queries (README, "Partitioning and clustering").
     PostgreSQL ignores it."""
 
-    partition_by_year: str | None = None  # a DATE, DATETIME or TIMESTAMP column
+    partition_by: str | None = None  # a DATE, DATETIME or TIMESTAMP column
+    partition_unit: Literal["DAY", "YEAR"] = "DAY"
     cluster_by: tuple[str, ...] = ()
 
 
@@ -43,3 +45,11 @@ class FeatureStore(ABC):
     @abstractmethod
     def replace(self, table: str, df: pd.DataFrame, layout: Layout = NO_LAYOUT) -> None:
         """Replace `table` with `df` atomically: a failure leaves the previous table intact."""
+
+    @abstractmethod
+    def replace_partition(
+        self, table: str, df: pd.DataFrame, column: str, value: dt.date, layout: Layout = NO_LAYOUT
+    ) -> None:
+        """Replace the rows of `table` where `column` = `value` with `df` (all its rows have that value)
+        atomically; the other rows stay. Creates the table, partitioned by `column` per day, if it is
+        missing. Columns new in `df` are added; columns missing in `df` are NULL in its rows."""

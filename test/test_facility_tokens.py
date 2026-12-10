@@ -87,8 +87,9 @@ class TestTransformAll:
 
         assert FACILITY_TOKEN_COLUMNS == [
             "location_id", "rank", "source_group", "category", "type", "distance_km", "bearing_sin", "bearing_cos",
+            "facility_id",
         ]
-        assert list(tokens.columns) == FACILITY_TOKEN_COLUMNS
+        assert list(tokens.columns) == ["publication_date", *FACILITY_TOKEN_COLUMNS]
 
     def test_constants(self):
         assert (K_FACILITIES, MAX_FACILITY_KM) == (32, 100)
@@ -218,7 +219,7 @@ class TestNearestFacilities:
         tokens = tokens_of(raw(measurement(*PARIS)))
 
         assert tokens.empty
-        assert list(tokens.columns) == FACILITY_TOKEN_COLUMNS
+        assert list(tokens.columns) == ["publication_date", *FACILITY_TOKEN_COLUMNS]
 
     def test_every_token_location_exists_in_the_features(self):
         output = transform_all(raw(
@@ -340,3 +341,45 @@ class TestMainlandFilter:
         tokens = tokens_of(raw(measurement(51.0, 2.35), record, facility(USER, 50.95, 2.35, type="kept")))
 
         assert tokens["type"].tolist() == ["kept"]
+
+
+class TestDimensions:
+    """pfas_facilities and pfas_locations: the dimensions the tokens and features reference."""
+
+    RAW = staticmethod(lambda: raw(
+        measurement(*PARIS),
+        measurement(*PARIS, name="same place"),
+        measurement(45.76, 4.83),
+        facility(USER, 45.70, 4.80, type="Textiles"),
+        facility(PRODUCER, 48.90, 2.40, type="Fluorochemicals"),
+        facility(PRESUMPTIVE, 48.80, 2.30, sector="Chemical industry"),
+    ))
+
+    def test_facility_id_is_the_row_number_in_coordinate_order(self):
+        facilities = transform_all(self.RAW()).facilities
+
+        assert facilities["facility_id"].tolist() == [0, 1, 2]
+        assert facilities["lat"].tolist() == [45.70, 48.80, 48.90]
+        assert list(facilities.columns) == [
+            "publication_date", "facility_id", "lat", "lon", "source_group", "category", "type", "sector", "name",
+            "city",
+        ]
+
+    def test_a_token_describes_the_facility_it_references(self):
+        output = transform_all(self.RAW())
+        joined = output.facility_tokens.merge(output.facilities, on="facility_id", suffixes=("", "_facility"))
+
+        assert len(joined) == len(output.facility_tokens) > 0
+        for column in ("source_group", "category", "type"):
+            assert (joined[column] == joined[f"{column}_facility"]).all(), column
+
+    def test_one_location_per_place_with_the_features_of_its_measurements(self):
+        output = transform_all(self.RAW())
+        features, locations = output.features, output.locations
+
+        assert locations["location_id"].tolist() == sorted(features["location_id"].unique())
+        merged = features.merge(locations, on="location_id", suffixes=("", "_location"))
+        feature_columns = [c for c in locations.columns if c not in ("publication_date", "location_id")]
+        for column in feature_columns:
+            assert (merged[column] == merged[f"{column}_location"]).all(), column
+        assert "pfas_sum" not in locations.columns

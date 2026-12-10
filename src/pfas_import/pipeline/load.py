@@ -1,18 +1,26 @@
-"""`pfas_import load`: publish the feature file, the facility token file and the ingestion state to the
-store TARGET selects.
+"""`pfas_import load`: publish the four import files and record the publication in the store TARGET selects.
 
-PostgreSQL writes all three in one transaction. BigQuery has none spanning tables: features first, then the
-facility tokens, then the state, so a failure in between only means the next run publishes again
-(`repository/ingestion_state.py`).
+Each table is added to its history (`<table>_history`, the partition of its `publication_date`) and
+replaces the current table (`repository/features.py`). The publication (`pfas_publications`) is recorded
+last: it holds the hash of the raw file the tables were made from, the same hash `extract` compares, so an
+unchanged source skips `transform` and `load` next time.
 
-The state holds the hash of the raw file the features were made from, the same hash `extract` compares, so
-an unchanged source skips `transform` and `load` next time.
+PostgreSQL writes everything in one transaction. BigQuery has none spanning tables, so a failure in between
+only means the next run publishes again, replacing the same publication (`repository/ingestion_state.py`).
 """
 import logging
 import time
 
+from pfas_import.domain.features import PUBLICATION_DATE_COLUMN
 from pfas_import.repository.factory import Publication
-from pfas_import.repository.files import FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY, RAW_SOURCE_KEY, DatasetFiles
+from pfas_import.repository.files import (
+    FACILITIES_KEY,
+    FACILITY_TOKENS_KEY,
+    IMPORT_SOURCE_KEY,
+    LOCATIONS_KEY,
+    RAW_SOURCE_KEY,
+    DatasetFiles,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,21 +32,27 @@ def run(
     tokens_file: str = FACILITY_TOKENS_KEY,
     raw_file: str = RAW_SOURCE_KEY,
 ) -> None:
+    published = publication.tables
     feature_df = files.read_import(import_file)
-    tokens_df = files.read_import(tokens_file)
-    features, tokens, state = publication.features, publication.facility_tokens, publication.state
-
-    logger.info("Starting publication to %s and %s", features.name, tokens.name)
+    tables = [
+        (published.features, feature_df),
+        (published.facility_tokens, files.read_import(tokens_file)),
+        (published.facilities, files.read_import(FACILITIES_KEY)),
+        (published.locations, files.read_import(LOCATIONS_KEY)),
+    ]
+    publication_date = feature_df[PUBLICATION_DATE_COLUMN].iloc[0]
+    logger.info("Starting publication %s to %s", publication_date, ", ".join(table.name for table, _ in tables))
 
     source_sha256 = files.raw_sha256(raw_file)
 
     transaction_started_at = time.monotonic()
-    with state.transaction():
-        features.replace(feature_df)
-        tokens.replace(tokens_df)
-        state.save(source_sha256, raw_file)
+    with publication.state.transaction():
+        for table, df in tables:
+            table.publish(df)
+        publication.state.save(publication_date, source_sha256, raw_file, [str(c) for c in feature_df.columns])
 
     logger.info(
-        "Publication transaction committed successfully in %.1f s",
+        "Publication %s committed successfully in %.1f s",
+        publication_date,
         time.monotonic() - transaction_started_at,
     )

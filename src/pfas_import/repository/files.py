@@ -1,5 +1,6 @@
 """Where the Parquet files live: raw downloads in the raw bucket, feature files in the import bucket."""
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from typing import IO, Any
 
 import pandas as pd
@@ -8,8 +9,10 @@ from pfas_import.storage.object_store import ObjectStore
 
 RAW_SOURCE_KEY: str = "last_download.parquet"
 IMPORT_SOURCE_KEY: str = "last_import.parquet"
-# The facility tokens of the same transform run, published as their own table.
+# The other tables of the same transform run, each published as its own table.
 FACILITY_TOKENS_KEY: str = "last_facility_tokens.parquet"
+FACILITIES_KEY: str = "last_facilities.parquet"
+LOCATIONS_KEY: str = "last_locations.parquet"
 
 
 class DatasetFiles:
@@ -27,14 +30,12 @@ class DatasetFiles:
     def import_url(self, key: str) -> str:
         return self.store.url(self.import_bucket, key)
 
-    def open_raw_for_writing(self, key: str) -> IO[Any]:
-        return self.store.open(self.raw_bucket, key, "wb")
+    def open_raw_for_writing(self, key: str) -> AbstractContextManager[IO[Any]]:
+        """The raw file is replaced only if the write completes; see ObjectStore.open_for_writing."""
+        return self.store.open_for_writing(self.raw_bucket, key)
 
-    def raw_exists(self, key: str) -> bool:
-        return self.store.exists(self.raw_bucket, key)
-
-    def remove_raw(self, key: str) -> None:
-        self.store.remove(self.raw_bucket, key)
+    def raw_size(self, key: str) -> int:
+        return self.store.size(self.raw_bucket, key)
 
     def raw_sha256(self, key: str) -> str:
         return self.store.sha256(self.raw_bucket, key)

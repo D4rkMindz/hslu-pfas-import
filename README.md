@@ -6,14 +6,15 @@ features for every PFAS measurement in mainland France from the distance to near
 them to BigQuery and checks the result. The same code runs locally against SeaweedFS and PostgreSQL.
 
 - **Quick start**: [`make setup`](#quick-start), then run the Kestra flow `pfas-trace.import`.
-- **Check the result**: [Verify the result](#verify-the-result) and the [verification queries](#verification-queries).
+- **Check the result**: [Verify the result](#verify-the-result), the [verification queries](#verification-queries) and
+  [screenshots of a cloud run](#evidence-from-a-cloud-run).
 - **Architecture**: [final diagram and its evolution from v0.1](#architecture).
 
 | Contents                                                                                                                         |
 |----------------------------------------------------------------------------------------------------------------------------------|
 | [Use case](#use-case) · [Team](#team) · [Data source](#data-source) · [Architecture](#architecture)                              |
 | [Setup](#setup) · [Pipeline](#pipeline): [ingestion](#ingestion), [transformations](#transformations), [data model](#data-model), [partitioning and clustering](#partitioning-and-clustering), [orchestration](#orchestration) |
-| [Verify the result](#verify-the-result) · [Known limitations](#known-limitations) · [Development](#development)                   |
+| [Verify the result](#verify-the-result) · [Evidence](#evidence-from-a-cloud-run) · [Known limitations](#known-limitations) · [Development](#development) |
 
 # Use case
 
@@ -33,7 +34,10 @@ industrial sectors.
 - `pfas_facility_tokens`: the 32 nearest facilities of every measurement location (distance and direction), for
   a model that looks at the individual facilities instead of aggregates.
 
-Every transformation below exists to produce these features; see [Transformations](#transformations).
+Around them: the dimensions `pfas_locations`, `pfas_facilities` and `pfas_publications`, and the history of
+every publication (`<table>_history`), so a model can be trained again on exactly the data of an earlier
+month ([Data model](#data-model)). Every transformation below exists to produce these features; see
+[Transformations](#transformations).
 
 # Team
 
@@ -109,9 +113,10 @@ PostgreSQL (development, midterm).
 | Local object store| MinIO                                 | SeaweedFS                          | SeaweedFS                                                         | S3-compatible and runs in one container (`weed mini`)                                                       |
 | Pipeline code     | one ingestion job                     | one job: download, extract, load   | four steps: extract, transform, load, verify                      | each step can be retried and rerun on its own, and its outputs are visible in Kestra                        |
 | Local/cloud       | separate dev and prod paths           | separate paths                     | one code base, `TARGET=local` or `cloud`                          | GCS is used through its S3 API, so the object store code is the same                                        |
-| Warehouse model   | staging → core → marts, star schema   | same                               | feature table + facility token table (+ ingestion state)          | the only consumer is an ML model that needs one wide row per sample; see [Data model](#data-model)          |
+| Warehouse model   | staging → core → marts, star schema   | same                               | wide fact table for the model, token bridge, dimensions location, facility, publication | the only consumer is an ML model that needs one wide row per sample; the dimensions serve analysis and joins; see [Data model](#data-model) |
+| Warehouse history | –                                     | –                                  | `<table>_history` per table, partitioned by `publication_date`    | a model must be reproducible: its training data stays queryable after the next publication                  |
 | Data quality      | "quality checks"                      | "quality checks"                   | `verify`: reconciliation with the import files + value rules      | checks are independent of the transform code, so a transform bug can't hide itself                          |
-| Change detection  | checksum                              | checksum                           | SHA-256 of the raw file; transform and load skipped if unchanged  | no work and no new table version when the source didn't change                                              |
+| Change detection  | checksum                              | checksum                           | SHA-256 of the raw file vs. the last publication (`pfas_publications`); transform and load skipped if unchanged | no work and no new publication when the source didn't change                                                |
 | Warehouse layout  | –                                     | –                                  | partitioning and clustering                                       | [Partitioning and clustering](#partitioning-and-clustering)                                                 |
 | Raw history       | "raw snapshots"                       | "raw snapshots"                    | versioned buckets, last 12 versions                               | the source keeps no history; versioning keeps it without changing the pipeline's file names                |
 | Credentials       | env / secret store                    | env / secret store                 | service account keys via `make setup` → Kestra secrets            | never in git or in the Terraform state                                                                      |
@@ -272,8 +277,9 @@ Kestra UI under Namespaces > `pfas-trace` > KV Store.
 
 `pfas_import extract` streams `full.parquet` over HTTPS into `raw/last_download.parquet` in 8 MiB chunks and
 computes its SHA-256 on the way. Nothing is written to the local disk, so the production path depends on no local
-storage. It then compares the hash with `pfas_ingestion_state.source_sha256`, the hash of the raw file that `load`
-published last.
+storage. The file is replaced only once the download is complete: it is a multipart upload that is aborted on an
+error, so a broken download leaves the previous file as it was. It then compares the hash with `source_sha256` of the
+latest row in `pfas_publications`, the hash of the raw file that `load` published last.
 
 **Full, not incremental.** The source only offers its complete current snapshot: no change API, no `updated_at`, no
 history. Incremental loading would first need a diff of two full files, which costs more than loading one. The
@@ -289,15 +295,16 @@ frequent run would download the same file and stop after `extract`.
 
 | Failure                                    | What happens                                                                                                  |
 |--------------------------------------------|---------------------------------------------------------------------------------------------------------------|
-| Source unreachable, HTTP error, broken stream | the partial download is deleted; Kestra retries (3 attempts, exponential backoff); then the run fails red. Published tables stay unchanged. |
-| `transform` fails                          | the import files are only written at the end, so the previous ones stay; retried like extract                |
-| `load` fails                               | each table load is atomic (`WRITE_TRUNCATE`; PostgreSQL: one transaction for all three tables); the state is saved last, so the next run publishes again. See [Known limitations](#known-limitations) for BigQuery. |
+| Source unreachable, HTTP error, broken stream | the partial upload is discarded, the previous raw file stays; Kestra retries (3 attempts, exponential backoff); then the run fails red. Published tables stay unchanged. |
+| `transform` fails                          | the import files are only written at the end, and like the raw file only replaced once written completely, so the previous ones stay; retried like extract |
+| `load` fails                               | each table load is atomic (`WRITE_TRUNCATE` of the table or of its history partition; PostgreSQL: one transaction for everything); the publication is recorded last, so the retry or the next run publishes again and replaces the same publication. See [Known limitations](#known-limitations) for BigQuery. |
 | `verify` finds an error                    | the run fails red; nothing is rolled back, the data stays for investigation                                  |
 
 ## Transformations
 
-`pfas_import transform` reads the raw file from the data lake and writes two Parquet files to the import bucket
-(`domain/features.py`). Each step and why the use case needs it:
+`pfas_import transform` reads the raw file from the data lake and writes four Parquet files to the import bucket
+(`domain/features.py`): the features, the facility tokens, the facilities and the locations. Each step and why
+the use case needs it:
 
 | # | Step                                     | Why                                                                                                                                           |
 |---|------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
@@ -311,31 +318,53 @@ frequent run would download the same file and stop after `extract`.
 | 8 | `location_id`: dense rank of the unique (`lat`, `lon`)                    | the join key to the facility tokens; about 39,000 locations for 730,636 measurements                                                   |
 | 9 | Facility tokens: the 32 nearest facilities within 100 km per location, with `distance_km` and the bearing as `bearing_sin`, `bearing_cos` | input for a model that weighs single facilities (e.g. by direction); with 32, the median location keeps all its facilities within 50 km. Sine and cosine encode the angle without a jump at 360° |
 | 10| `date` to a timestamp, `year` to an integer, numbers downcast             | typed columns for BigQuery (TIMESTAMP, INT64) and the partitioning; smaller files                                                  |
+| 11| Facilities: every source facility, `facility_id` = row number in the order (`lat`, `lon`, group, category, type); tokens carry the `facility_id` | the facility dimension: a token points to its facility, so an analysis or a model can look up its name, sector or city |
+| 12| Locations: one row per `location_id` with its coordinates and proximity features | the location dimension: the features depend on the place only, so they can be read per place without the measurements |
+| 13| `publication_date` (the day of the run, UTC) as the first column of every table | the key of a publication in the history: the training data of a model stays identifiable and queryable |
 
 The column contract with `pfas_trace` is described in [`docs/feature-parity.md`](docs/feature-parity.md).
 
 ## Data model
 
-| Table                   | Grain: one row is ...                                                                                             | Rows (2026-12)    |
-|-------------------------|-------------------------------------------------------------------------------------------------------------------|-------------------|
-| `pfas_features`         | one measurement in mainland France: one analysis of one sample at one place and date, as published by the source | 730,636           |
-| `pfas_facility_tokens`  | one facility near one measurement location: (`location_id`, `rank`), rank 1 = nearest                             | 1,220,321         |
-| `pfas_ingestion_state`  | the last publication (a single row): hash and key of the raw file, time                                            | 1                 |
+| Table                   | Role       | Grain: one row is ...                                                                                  | Rows (2026-12) |
+|-------------------------|------------|--------------------------------------------------------------------------------------------------------|----------------|
+| `pfas_features`         | fact       | one measurement in mainland France: one analysis of one sample at one place and date, as published by the source | 730,636 |
+| `pfas_facility_tokens`  | bridge     | one facility near one measurement location: (`location_id`, `rank`), rank 1 = nearest, with its `facility_id` | 1,220,321 |
+| `pfas_locations`        | dimension  | one measurement location (`location_id`): coordinates and proximity features                            | ~39,000 |
+| `pfas_facilities`       | dimension  | one PFAS source facility (`facility_id`): coordinates, group, category, type, sector, name, city         | ~1,500 |
+| `pfas_publications`     | dimension  | one publication (`publication_date`): hash and key of the raw file, feature columns, time               | 1 per month |
+| `<table>_history`       | history    | the same as `<table>`, for every publication (`publication_date`)                                       | rows × publications |
+
+Every row of every table carries its `publication_date`. The tables without a suffix hold the current
+publication; `pfas_trace` reads those.
 
 **Facts and dimensions.** `pfas_features` is the fact table: the measure is `pfas_sum` (the label), the keys are
-`location_id` and `date`, and `matrix`, `unit`, `name` and `city` describe the measurement. Conceptually there are
-three dimensions:
+`location_id` → `pfas_locations`, `publication_date` → `pfas_publications` and `date`; `matrix`, `unit`, `name`
+and `city` describe the measurement (degenerate dimensions: they have no attributes of their own).
+`pfas_facility_tokens` is a bridge between `pfas_locations` and `pfas_facilities` (many facilities per location,
+many locations per facility) with `distance_km` and the bearing as the measures of the pair. The date has no
+table: BigQuery's date functions (`EXTRACT`, `DATE_TRUNC`) cover what a calendar table would add, and the
+model uses `date` and `year` directly.
 
-- **location** (`location_id`, `lat`, `lon`, and all proximity features, which depend on the place only),
-- **date** (`date`, `year`),
-- **facility** (`source_group`, `category`, `type`), linked to the locations through `pfas_facility_tokens`, a bridge
-  table with `distance_km` and the bearing as the measures of the pair.
+```text
+pfas_publications ──< pfas_features >── pfas_locations ──< pfas_facility_tokens >── pfas_facilities
+   (publication)        (fact)            (location)            (bridge)              (facility)
+```
 
-**Why no physical star schema** (planned in v0.1): the only consumer is the training of an ML model, which needs one
-row per sample with all features. With a star schema every training run would join the location features back onto
-the measurements. The wide table repeats the location features for every measurement of a location (18.7 on
-average); the whole table is 0.55 GB, so that is cheap, while every read saves the join. The token table stays
-separate because it has another grain (up to 32 rows per location) and is only needed by one kind of model.
+**Why the fact table is wide** (a star schema was planned in v0.1): the only consumer is the training of an ML
+model, which needs one row per sample with all features. With only the keys in the fact table every training
+run would join `pfas_locations` back onto the measurements. So `pfas_features` repeats the location's
+features on every measurement of that location (18.7 on average); the whole table is 0.55 GB, so that is
+cheap, while every read saves the join. `pfas_locations` holds the same values once per place for analyses
+per location. The token table stays separate because it has another grain (up to 32 rows per location) and
+is only needed by one kind of model.
+
+**History.** `load` adds every table to `<table>_history` before it replaces the current one: one partition
+per `publication_date`. A model records the `publication_date` it was trained on and can read exactly those
+rows again later, e.g. `SELECT * FROM pfas_features_history WHERE publication_date = '2026-12-10'` (see
+[Verification queries](#verification-queries)). `location_id` and `facility_id` are only stable within a
+publication, so joins in the history include `publication_date`. The raw files of a publication stay as
+versions in the buckets (`source_sha256` in `pfas_publications` identifies the one).
 
 ## Partitioning and clustering
 
@@ -345,7 +374,8 @@ separate because it has another grain (up to 32 rows per location) and is only n
 |------------------------|----------------------------|-------------------------|------------------------------------------------------------------------------------------|
 | `pfas_features`        | by year of `date` (17 partitions, 15k–79k rows each) | `matrix`, `location_id` | trends over years, recent data only; one medium at a time (e.g. drinking water); joins to the tokens on `location_id`; `pfas_trace` reads everything |
 | `pfas_facility_tokens` | none                       | `location_id`           | joined on `location_id`, looked up per location                                          |
-| `pfas_ingestion_state` | none                       | none                    | one row                                                                                  |
+| `pfas_locations`, `pfas_facilities`, `pfas_publications` | none | none          | small (up to 39k rows), read whole or joined                                             |
+| `<table>_history`      | by day of `publication_date` | as the current table  | one publication at a time (`WHERE publication_date = ...`): reads one partition          |
 
 - **Year, not day or month:** the 731k rows span 2010–2026. Daily partitions would be tiny (about 120 rows), and
   BigQuery stores and plans every partition separately. Yearly partitions match the typical filter ("since 2024",
@@ -354,6 +384,9 @@ separate because it has another grain (up to 32 rows per location) and is only n
   so analyses don't mix them) with only 10 values, so it prunes whole blocks; within a medium, `location_id` keeps the
   rows of one place together for the join to the tokens.
 - **Tokens not partitioned:** no time column and only 121 MB; partitions would only add overhead.
+- **History by `publication_date`, per day:** a query reads one publication, so each is its own partition
+  (12 a year with monthly runs). `load` replaces that partition in one load job (`<table>$YYYYMMDD`,
+  `WRITE_TRUNCATE`), so a retry or a forced rerun the same day replaces it instead of adding a copy.
 - **Trade-off:** the table is about 0.55 GB, so the savings are small in money. A full read (`pfas_trace`) scans
   everything either way. A query on recent years scans a fraction (dry run, bytes BigQuery bills at most):
 
@@ -364,7 +397,8 @@ separate because it has another grain (up to 32 rows per location) and is only n
 | since 2024, drinking water, joined to the 5 nearest facilities | 87.0 MiB   | 66.4 MiB   |
 | everything (`pfas_trace`)                              | 526.2 MiB          | 527.3 MiB  |
 
-The dry run counts partitions only; clustering lowers the bytes billed further when the query runs.
+The dry run counts partitions only; clustering lowers the bytes billed further when the query runs. Measured before
+the `publication_date` column was added, which adds 8 bytes per row (5.6 MiB in all; `pfas_features` is now 532.9 MiB).
 
 A load job can't change the layout of an existing table, so `load` drops a table whose layout differs and creates it
 again (once, after a layout change; that one replacement is not atomic).
@@ -384,19 +418,24 @@ extract ──► If: changed or force ──► transform ──► load ──
 |---------------|---------------------------------------------------------------------------------------------------------------------------------|
 | Schedule      | `@monthly` (the 1st, 00:00 UTC). If Kestra was not running then, it runs once when it starts again (`recoverMissedSchedules: LAST`) |
 | Dependencies  | sequential tasks; `transform` and `load` only if `extract` reports `changed` or the input `force` is set; `verify` always       |
-| Retries       | `extract`, `transform`, `load`: 3 attempts with exponential backoff (`interval: PT1M`, `maxInterval: PT10M`); each attempt is a new execution of `step`. Each step is idempotent: it overwrites its file or replaces the whole table. `verify` has none: a failed check fails again |
+| Retries       | `extract`, `transform`, `load`: 3 attempts with exponential backoff (`interval: PT1M`, `maxInterval: PT10M`); each attempt is a new execution of `step`. Each step is idempotent: it overwrites its files, or replaces the current tables and the same publication in the history. `verify` has none: a failed check fails again |
 | Concurrency   | one execution at a time (`concurrency: limit 1, QUEUE`): two runs would write the same files and tables                         |
 | Reruns        | "Execute" with `force = true` reprocesses the current snapshot, e.g. after a change of the transform code. A failed execution can be restarted from the failed task ("Restart" in the UI) |
 | Backfills     | Kestra can backfill the schedule, but the source only serves its current snapshot: a backfill for an old month would load today's data. Old snapshots are kept as versions of the raw file instead, see below |
-| Outputs       | every step's result (`changed`, `sha256`, `rows`, `checks`, ...) is an output of its task in `import`                           |
+| Outputs       | every step's result (`changed`, `sha256`, `publication_date`, `rows`, `checks`, ...) is an output of its task in `import`      |
 
-**Reprocessing an old snapshot** (the backfill for this source): restore an older version of the raw file, then run
-the flow with `force = true`:
+**Reprocessing an old snapshot** (the backfill for this source, `TARGET=cloud`): restore an older version of the raw
+file, then "Execute" the flow `import` with `download = false`:
 
 ```bash
 gcloud storage ls --all-versions gs://<GCP_PROJECT_ID>-raw/last_download.parquet   # lists name#generation
 gcloud storage cp "gs://<GCP_PROJECT_ID>-raw/last_download.parquet#<generation>" gs://<GCP_PROJECT_ID>-raw/last_download.parquet
 ```
+
+With `download = false`, `extract` hashes the restored file instead of downloading the source
+(`pfas_import extract --no-download`). It differs from the published one, so `transform` and `load` publish it
+(as the publication of today) and `verify` checks it. The next scheduled run downloads the current snapshot again
+and publishes it in turn. Earlier publications stay in the history either way.
 
 ## Running steps manually
 
@@ -422,11 +461,14 @@ With `TARGET=local`, the Parquet files go to S3 or to a local folder, set by `OB
 
 # Verify the result
 
-`pfas_import verify` checks the two published tables, `pfas_features` and `pfas_facility_tokens`: each must hold
-exactly the content of its import file (`import/last_import.parquet`, `import/last_facility_tokens.parquet`), and
-their values must make sense. `docs/feature-parity.md` describes both tables. It is independent of the other steps:
-it reads the import file and the published table itself and shares no logic with `transform` or `load`, so it can run
-at any time, and a bug in the transform cannot hide itself. The Kestra flow runs it at the end of every execution.
+`pfas_import verify` checks the published tables, `pfas_features`, `pfas_facility_tokens`, `pfas_facilities` and
+`pfas_locations`: each must hold exactly the content of its import file (`import/last_import.parquet`,
+`last_facility_tokens.parquet`, `last_facilities.parquet`, `last_locations.parquet`), so must its publication in
+`<table>_history`, the keys must be unique and every reference must find its row, the publication must be recorded
+in `pfas_publications`, and the values must make sense. `docs/feature-parity.md` describes the tables. It is
+independent of the other steps: it reads the import files and the published tables itself and shares no logic with
+`transform` or `load`, so it can run at any time, and a bug in the transform cannot hide itself. The Kestra flow runs
+it at the end of every execution.
 
 ```bash
 uv run --env-file .env pfas_import verify  # TARGET from .env: PostgreSQL (local) or BigQuery (cloud)
@@ -437,7 +479,7 @@ Every check prints one line: `PASS`, `WARN` (a warning, never fails) or `FAIL` (
 investigation, nothing is rolled back. In Kestra, the task also has the outputs `checks`, `passed`, `warnings` and
 `errors`.
 
-Expected output (source downloaded 2026-12-10, 730,636 rows, 92 columns; the counts change with the monthly source):
+Expected output (source downloaded 2026-12-10, 730,636 rows, 93 columns; the counts change with the monthly source):
 
 ```text
 PASS  published table exists
@@ -449,10 +491,18 @@ PASS  producer: nearest distance agrees with the band counts
 ...
 PASS  matrix is a known value
 WARN  rows are unique without pfas_sum (the label)  (28522: 15819 groups, 9372 with different pfas_sum)
-PASS  facility tokens: published table exists
+PASS  every location_id exists in the location table
+PASS  history: published table exists
 ...
-PASS  facility tokens: every location_id exists in the feature table
-91 of 92 checks passed, 1 warnings, 0 errors
+PASS  facility tokens: every facility_id exists in the facility table
+...
+PASS  facilities: facility_id is unique
+...
+PASS  locations: history: reconciliation: publication_date equals the import file
+PASS  publications: published table exists
+PASS  publications: the publication of the import files is recorded
+PASS  publications: feature columns equal the previous publication  (no previous publication)
+142 of 143 checks passed, 1 warnings, 0 errors
 ```
 
 The warning is expected: the source has separate analyses (their per-compound values differ) at the same place and
@@ -470,7 +520,8 @@ date. They stay in the table, `pfas_sum = 0` (no PFAS detected) included.
 | reconciliation: non-NULL count per column equals the import file | error | values were lost to NULL                                                                  |
 | reconciliation: sum per numeric column equals the import file | error | a value changed (relative tolerance 1e-9)                                                   |
 | reconciliation: date range equals the import file        | error    | min or max `date` differs                                                                        |
-| no NULL in date, year, lat, lon, name, pfas_sum, matrix, unit, location_id | error | a required value is missing (`city` and `sector` may be NULL)                     |
+| reconciliation: publication_date equals the import file  | error    | a row belongs to another publication (also in every table below)                                 |
+| no NULL in publication_date, date, year, lat, lon, name, pfas_sum, matrix, unit, location_id | error | a required value is missing (`city` and `sector` may be NULL) |
 | coordinates in mainland France                           | error    | a row is outside lat 41.3..51.1, lon -5.2..9.6 (mainland France with Corsica)                    |
 | pfas_sum is not negative                                 | error    | `pfas_sum < 0` (0 is valid: nothing detected)                                                    |
 | date is not in the future                                | error    | `date` after today                                                                               |
@@ -481,6 +532,7 @@ date. They stay in the table, `pfas_sum = 0` (no PFAS detected) included.
 | unit is a known value                                    | warning  | `unit` is not one of `ng/l`, `ng/kg dw`, `ng/kg fw`, `ng/kg`                                     |
 | matrix is a known value                                  | warning  | `matrix` is not one of the 10 known matrices                                                     |
 | rows are unique without pfas_sum (the label)             | warning  | rows are equal in every column except `pfas_sum`; the detail counts the groups with different `pfas_sum` |
+| every location_id exists in the location table           | error    | a measurement points to a location that `pfas_locations` does not have                          |
 
 The three `<prefix>` checks run for every source category: `producer`, `user`, `presumptive` and each presumptive
 sector (tier 2).
@@ -489,7 +541,7 @@ The facility token table gets its own block; every check name starts with `facil
 
 | Check                                                    | Severity | Fails when                                                                                       |
 |----------------------------------------------------------|----------|--------------------------------------------------------------------------------------------------|
-| published table exists, schema                           | error    | `pfas_facility_tokens` or one of its 8 columns is missing                                        |
+| published table exists, schema                           | error    | `pfas_facility_tokens` or one of its 10 columns is missing                                       |
 | reconciliation: ... (as above)                           | error    | the table differs from `import/last_facility_tokens.parquet`                                     |
 | no NULL in location_id, rank, ...                        | error    | a token value is missing                                                                         |
 | rank is a whole number in 1..32                          | error    | `rank` out of range or fractional                                                                |
@@ -498,6 +550,25 @@ The facility token table gets its own block; every check name starts with `facil
 | (location_id, rank) is unique                            | error    | a location has two tokens with the same rank                                                     |
 | ranks are consecutive from 1 and sorted by distance      | error    | a rank is skipped, or a higher rank is closer than the rank before it                            |
 | every location_id exists in the feature table            | error    | a token points to a location that `pfas_features` does not have                                  |
+| every facility_id exists in the facility table           | error    | a token points to a facility that `pfas_facilities` does not have                                |
+
+The dimensions get a block each (`facilities:`, `locations:`), the history of every table one (`history:`,
+`facility tokens: history:`, ...), and the publication one (`publications:`):
+
+| Check                                                    | Severity | Fails when                                                                                       |
+|----------------------------------------------------------|----------|--------------------------------------------------------------------------------------------------|
+| facilities: / locations: published table exists, schema, reconciliation | error | as above, against `last_facilities.parquet` / `last_locations.parquet`               |
+| facilities: / locations: no NULL in ...                  | error    | a key, coordinate, group or category is missing                                                  |
+| facilities: facility_id is unique / locations: location_id is unique | error | two rows share a key                                                                    |
+| facilities: / locations: coordinates in mainland France  | error    | a facility or location lies outside the bounding box                                             |
+| history: published table exists, reconciliation         | error    | the publication of the import file in `<table>_history` is missing or differs from the file (columns of earlier publications are ignored) |
+| publications: the publication of the import files is recorded | error | `pfas_publications` has no row for the `publication_date` of the files                       |
+| publications: feature columns equal the previous publication | **warning** | `pfas_features` has columns more or fewer than the publication before; the detail lists them |
+
+The last one is a warning on purpose: the tier-2 columns come from the presumptive sectors of the source, so a
+new, renamed or removed sector changes the schema of `pfas_features` by four columns. That is expected now and
+then, and `pfas_trace` reads the columns dynamically, but someone should know. The history keeps the columns of
+every publication: the ones a publication doesn't have are NULL in its rows.
 
 ## Run the checks in pgAdmin or the BigQuery console
 
@@ -519,20 +590,23 @@ missing column, ...) and show that every check fails as it should: `make test`.
 For the BigQuery console (replace `<project>` with `GCP_PROJECT_ID`) or `bq query --nouse_legacy_sql '...'`:
 
 ```sql
--- 1. The publication: rows, locations, period, when
-SELECT COUNT(*) AS measurements, COUNT(DISTINCT location_id) AS locations, MIN(date) AS first, MAX(date) AS last
-FROM `<project>.pfas_import.pfas_features`;
-SELECT * FROM `<project>.pfas_import.pfas_ingestion_state`;
+-- 1. The publication: rows, locations, period, when; and every publication so far
+SELECT publication_date, COUNT(*) AS measurements, COUNT(DISTINCT location_id) AS locations,
+       MIN(date) AS first, MAX(date) AS last
+FROM `<project>.pfas_import.pfas_features` GROUP BY publication_date;
+SELECT publication_date, source_sha256, published_at FROM `<project>.pfas_import.pfas_publications`
+ORDER BY publication_date;
 
--- 2. The grain: 0 duplicate (location_id, rank) and 0 tokens without a measurement location
+-- 2. The grain and the keys: 0 duplicate (location_id, rank), 0 tokens without a location or a facility
 SELECT COUNT(*) - COUNT(DISTINCT FORMAT('%d/%d', location_id, rank)) AS duplicate_tokens,
-       COUNTIF(location_id NOT IN (SELECT location_id FROM `<project>.pfas_import.pfas_features`)) AS orphan_tokens
+       COUNTIF(location_id NOT IN (SELECT location_id FROM `<project>.pfas_import.pfas_locations`)) AS orphan_locations,
+       COUNTIF(facility_id NOT IN (SELECT facility_id FROM `<project>.pfas_import.pfas_facilities`)) AS orphan_facilities
 FROM `<project>.pfas_import.pfas_facility_tokens`;
 
--- 3. The layout: PARTITION BY and CLUSTER BY in the DDL, rows per partition
+-- 3. The layout: PARTITION BY and CLUSTER BY in the DDL, rows per partition (by year; history: by publication)
 SELECT table_name, ddl FROM `<project>.pfas_import.INFORMATION_SCHEMA.TABLES`;
-SELECT partition_id, total_rows FROM `<project>.pfas_import.INFORMATION_SCHEMA.PARTITIONS`
-WHERE table_name = 'pfas_features' ORDER BY partition_id;
+SELECT table_name, partition_id, total_rows FROM `<project>.pfas_import.INFORMATION_SCHEMA.PARTITIONS`
+WHERE table_name IN ('pfas_features', 'pfas_features_history') ORDER BY table_name, partition_id;
 
 -- 4. The use case: median PFAS in drinking water by the distance to the nearest PFAS producer
 SELECT CASE WHEN producer_distance_min < 5 THEN '0-5 km' WHEN producer_distance_min < 25 THEN '5-25 km'
@@ -541,10 +615,81 @@ SELECT CASE WHEN producer_distance_min < 5 THEN '0-5 km' WHEN producer_distance_
 FROM `<project>.pfas_import.pfas_features`
 WHERE matrix = 'Drinking water' AND unit = 'ng/l'
 GROUP BY distance ORDER BY MIN(producer_distance_min);
+
+-- 5. The history: the training data of an earlier publication, joined to its facilities
+SELECT f.publication_date, f.pfas_sum, t.rank, t.distance_km, fac.name, fac.sector
+FROM `<project>.pfas_import.pfas_features_history` AS f
+JOIN `<project>.pfas_import.pfas_facility_tokens_history` AS t USING (publication_date, location_id)
+JOIN `<project>.pfas_import.pfas_facilities_history` AS fac USING (publication_date, facility_id)
+WHERE f.publication_date = (SELECT MAX(publication_date) FROM `<project>.pfas_import.pfas_publications`)
+  AND t.rank = 1
+LIMIT 10;
 ```
 
-Expected: query 2 returns `0, 0`; query 3 shows a yearly `PARTITION BY` on `date` and `CLUSTER BY matrix,
-location_id` for `pfas_features`, and one partition per year from 2010 to 2026.
+Expected: query 1 shows one `publication_date` in `pfas_features` and one row per publication in
+`pfas_publications`; query 2 returns `0, 0, 0`; query 3 shows a yearly `PARTITION BY` on `date` and `CLUSTER BY
+matrix, location_id` for `pfas_features` with one partition per year from 2010 to 2026, and one partition per
+publication for `pfas_features_history`; query 5 returns the nearest facility of 10 measurements of the latest
+publication, read from the history.
+
+## Evidence from a cloud run
+
+Screenshots of 2026-12-10, against the GCP project `pfas-trace`: the Kestra runs on the server atc.darker.dev
+(Kestra 2.0, namespace `pfas-import.demo`, image `ghcr.io/d4rkmindz/hslu-pfas-import:latest`), the tables in the
+BigQuery console after that run.
+
+The flow `import`, the first run with the history and the dimensions: `extract`, `transform`, `load` and `verify`,
+4 minutes 21 seconds. `extract` found no publication in `pfas_publications` yet, so `transform` and `load` ran.
+
+![Kestra execution of import](docs/evidence/kestra-run-gantt.png)
+
+The end of the `verify` log of that run: the history of every table, the publication record and the column check
+(no previous publication yet). 142 of 143 checks passed; the one warning is the expected duplicate rows (see above).
+
+![verify log](docs/evidence/kestra-verify-log.png)
+
+The tables after that run (`bq ls pfas_import`, and the partitions from `INFORMATION_SCHEMA.PARTITIONS`):
+
+```text
+            tableId              Type   Time Partitioning               Clustered Fields
+  pfas_facilities                TABLE
+  pfas_facilities_history        TABLE  DAY (field: publication_date)
+  pfas_facility_tokens           TABLE                                  location_id
+  pfas_facility_tokens_history   TABLE  DAY (field: publication_date)   location_id
+  pfas_features                  TABLE  YEAR (field: date)              matrix, location_id
+  pfas_features_history          TABLE  DAY (field: publication_date)   matrix, location_id
+  pfas_locations                 TABLE
+  pfas_locations_history         TABLE  DAY (field: publication_date)
+  pfas_publications              TABLE
+
+  table_name                     partition_id   total_rows    MiB
+  pfas_facilities_history        20261210            1,519     0.2
+  pfas_facility_tokens_history   20261210        1,220,321   133.9
+  pfas_features_history          20261210          730,636   532.9
+  pfas_locations_history         20261210           38,991    25.0
+```
+
+`pfas_features`: partitioned by year on `date`, clustered by `matrix, location_id`, 730,636 rows in 17 partitions,
+533 MB.
+
+![BigQuery table details](docs/evidence/bigquery-pfas-features-details.png)
+
+`pfas_features_history`: partitioned by day on `publication_date`, clustered like `pfas_features`; one partition so
+far, the publication of 2026-12-10, with the same 730,636 rows.
+
+![BigQuery history table details](docs/evidence/bigquery-pfas-features-history-details.png)
+
+The dry run of "since 2024, drinking water, average per location" from
+[Partitioning and clustering](#partitioning-and-clustering): 5.8 MB of 533 MB.
+
+![BigQuery dry run](docs/evidence/bigquery-dry-run.png)
+
+`extract --no-download` ([reprocessing an old snapshot](#orchestration)), the step that `import` runs with
+`download = false`, here started directly as the flow `step`: `extract` hashes the raw file in the bucket instead of
+downloading the source and compares it with the last publication in `pfas_publications`. It was the published one, so
+`transform` and `load` would be skipped.
+
+![extract without download](docs/evidence/kestra-backfill-no-download.png)
 
 # Known limitations
 
@@ -552,14 +697,24 @@ location_id` for `pfas_features`, and one partition per year from 2010 to 2026.
   holds within one instance. A local stack with `TARGET=cloud` on `pfas-trace` publishes to the same buckets and
   dataset as the server atc.darker.dev. The runs replace the tables as a whole, so the result stays consistent, but
   the work is done twice. For development against the cloud, use another `GCP_PROJECT_ID`.
-- **No transaction across BigQuery tables.** `load` replaces the features, then the facility tokens, then the
-  ingestion state. If a later load fails, the two tables are from different runs until the retry or the next run;
-  `verify` reports it (the token table no longer equals its import file) and the execution turns red. PostgreSQL
-  writes all three in one transaction.
-- **`location_id` is not stable across publications**: it is a rank of the coordinates of the current snapshot. Join
-  the two tables of the same publication only.
-- **No history in the warehouse.** The tables hold the current snapshot only; earlier snapshots exist as versions of
-  the files in the buckets (12 months).
+- **No transaction across BigQuery tables.** `load` publishes the features, the facility tokens, the facilities and
+  the locations (each: history partition, then current table), then records the publication. If a later load fails,
+  the tables are from different runs until the retry or the next run; `verify` reports it (a table no longer equals
+  its import file, or the publication is not recorded) and the execution turns red. PostgreSQL writes everything in
+  one transaction.
+- **`location_id` and `facility_id` are not stable across publications**: they are ranks within the current
+  snapshot. Join tables of the same publication only: current with current, or on `publication_date` in the history.
+- **One publication per day in the history.** A second publication on the same day (e.g. a forced rerun) replaces the
+  first in `<table>_history`; publications of different days all stay. The history is never deleted: it grows by
+  about 0.7 GB per publication (a few cents a year in BigQuery storage).
+- **The feature columns follow the source.** A new, renamed or removed presumptive sector adds or removes four
+  columns of `pfas_features` in the next publication. `verify` warns about it, and the history keeps the columns of
+  every publication (NULL where a publication doesn't have them). A consumer that expects fixed columns breaks.
+- **The raw files keep 12 versions only** (a year of monthly runs, fewer if the flow is also run by hand), while the
+  history in BigQuery keeps every publication. Reprocessing an older raw file needs it to be among those versions.
+- **`pfas_ingestion_state` is replaced by `pfas_publications`.** A dataset from before (with the single-row table)
+  publishes again on its next run, because no publication is recorded yet; the old table is no longer used and can be
+  dropped (done in `pfas-trace` on 2026-12-10).
 - **A new transform version needs `force`.** Change detection looks at the source file only; after a code change,
   run the flow with `force = true`.
 - **Production depends on one server.** Kestra runs on the server atc.darker.dev, not in GCP: if it is down on the
