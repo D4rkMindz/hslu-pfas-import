@@ -218,6 +218,10 @@ make tf-apply
 The tables belong to the pipeline, not to Terraform: `load` creates them with their partitioning and clustering
 ([Partitioning and clustering](#partitioning-and-clustering)).
 
+Terraform also creates the datasets `pfas_trace` and `pfas_trace_dev` and the service accounts `pfas-ui-reader` (reads
+`pfas_import` and `pfas_trace`) and `pfas-predictor` (reads `pfas_import`, writes both trace datasets). Terraform does
+not create their keys: `make sa-keys` prints the `gcloud iam service-accounts keys create` commands to run.
+
 `make tf-destroy` deletes the buckets with their files, the dataset with its tables and the service account with its
 keys. It asks twice: for the project id, then Terraform's own `yes`. The project and the state bucket stay; to delete
 the project, too: `gcloud projects delete <GCP_PROJECT_ID>`.

@@ -47,7 +47,8 @@ FACILITY_LABEL = "facilities: "
 FACILITY_COLUMNS: tuple[str, ...] = (
     PUBLICATION_DATE, "facility_id", "lat", "lon", "source_group", "category", "type", "sector", "name", "city",
 )
-FACILITY_NOT_NULL_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "facility_id", "lat", "lon", "source_group", "category")
+# `source_group` may be NULL: a presumptive facility without sector and type still counts in `presumptive_*`.
+FACILITY_NOT_NULL_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "facility_id", "lat", "lon", "category")
 LOCATION_LABEL = "locations: "
 LOCATION_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "location_id", "lat", "lon")
 LOCATION_NOT_NULL_COLUMNS: tuple[str, ...] = LOCATION_COLUMNS

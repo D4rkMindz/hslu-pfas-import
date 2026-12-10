@@ -66,7 +66,7 @@ features), written to `last_facilities.parquet`.
 | `publication_date` | date | as in `pfas_features` |
 | `facility_id` | integer | dense 0..n-1 in the sort order (`lat`, `lon`, `source_group`, `category`, `type`) |
 | `lat`, `lon` | float | coordinates |
-| `source_group` | string | `producer`, `user` or the tier-2 prefix |
+| `source_group` | string | `producer`, `user` or the tier-2 prefix; NULL for a presumptive facility without sector and type |
 | `category` | string | `PFAS production facility`, `Known PFAS user`, `Presumptive` |
 | `type`, `sector` | string | source columns, stripped |
 | `name`, `city` | string | source columns, nullable |
