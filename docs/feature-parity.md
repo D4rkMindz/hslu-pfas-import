@@ -4,7 +4,9 @@ Since 2026-11-20 this pipeline is the only feature extractor. The data science p
 ([`D4rkMindz/pfas-trace`](https://github.com/D4rkMindz/pfas-trace), package `pfas_trace`) has no transform of its own any more:
 
 - `FEATURE_STORAGE=bigquery`: it reads the published tables `pfas_import.pfas_features` and
-  `pfas_import.pfas_facility_tokens`.
+  `pfas_import.pfas_facility_tokens` (the current publication). To train on an earlier publication again, it
+  reads the same rows from `pfas_features_history` and `pfas_facility_tokens_history` with
+  `WHERE publication_date = '<date>'`.
 - `FEATURE_STORAGE=parquet`: it reads the import files of this pipeline. `make features` in `pfas_trace` runs
   `pfas_import transform` with the local object store and copies `last_import.parquet` to
   `data/features.parquet` and `last_facility_tokens.parquet` to `data/facility_tokens.parquet`.
@@ -19,15 +21,22 @@ One row per measurement in mainland France (incl. Corsica).
 
 | Column | Type | Meaning |
 |---|---|---|
+| `publication_date` | date | the publication the row belongs to: the day of its transform run (UTC), the same in every row and table of one publication |
 | `date`, `lat`, `lon`, `name`, `city`, `pfas_sum`, `matrix`, `unit`, `type`, `sector` | | measurement columns of the source |
 | `year` | integer | year of the measurement, taken from the source column `year` (equals the year of `date`) |
-| `location_id` | integer | dense rank 0..n-1 of the sorted unique (`lat`, `lon`); the join key to `pfas_facility_tokens` |
+| `location_id` | integer | dense rank 0..n-1 of the sorted unique (`lat`, `lon`); the join key to `pfas_locations` and `pfas_facility_tokens` |
 | `<prefix>_distance_min` | float | distance in km to the nearest source of the group |
 | `<prefix>_count_0_5km`, `_count_5_25km`, `_count_25_50km` | integer | sources of the group in each band |
 
 Prefixes: the tier-1 categories `producer`, `user`, `presumptive`, and one tier-2 prefix per presumptive
-sector (falling back to the type). `location_id` values can change when new locations appear in the source,
-so always join the two tables of the same publication.
+sector (falling back to the type). The tier-2 prefixes come from the data: when the source adds, renames or
+removes a sector, the next publication has four columns more or fewer. `verify` reports that as a warning
+(`publications: feature columns equal the previous publication`); `pfas_trace` reads the columns
+dynamically. In the history table the columns of all publications exist; the ones a publication doesn't
+have are NULL in its rows.
+
+`location_id` and `facility_id` values can change when new locations or facilities appear in the source, so
+always join tables of the same publication (current with current, or on `publication_date` in the history).
 
 ## pfas_facility_tokens
 
@@ -37,14 +46,50 @@ One row per (`location_id`, `rank`): the 32 nearest facilities of a measurement 
 
 | Column | Type | Meaning |
 |---|---|---|
-| `location_id` | integer | location in `pfas_features` |
+| `publication_date` | date | as in `pfas_features` |
+| `location_id` | integer | location in `pfas_locations` and `pfas_features` |
 | `rank` | integer | 1 = nearest, consecutive, sorted by distance |
 | `source_group` | string | `producer`, `user` or the tier-2 prefix of a presumptive facility (same vocabulary as the feature prefixes, without the aggregate `presumptive`) |
 | `category` | string | source category: `PFAS production facility`, `Known PFAS user`, `Presumptive` |
 | `type` | string | source facility type, e.g. `Industrial site`, `Airport`, `Military site` |
 | `distance_km` | float | haversine distance in km, 0..100 |
 | `bearing_sin`, `bearing_cos` | float | initial bearing from the measurement location to the facility, clockwise from north |
+| `facility_id` | integer | the facility in `pfas_facilities`; `source_group`, `category` and `type` repeat its values |
 
-`pfas_import verify` checks both tables: reconciliation against the import files, the value rules,
-`year` = year of `date`, unique and consecutive ranks sorted by distance, and that every token
-`location_id` exists in `pfas_features`.
+## pfas_facilities
+
+One row per PFAS source facility with valid coordinates in mainland France (the same filter as the
+features), written to `last_facilities.parquet`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `publication_date` | date | as in `pfas_features` |
+| `facility_id` | integer | dense 0..n-1 in the sort order (`lat`, `lon`, `source_group`, `category`, `type`) |
+| `lat`, `lon` | float | coordinates |
+| `source_group` | string | `producer`, `user` or the tier-2 prefix |
+| `category` | string | `PFAS production facility`, `Known PFAS user`, `Presumptive` |
+| `type`, `sector` | string | source columns, stripped |
+| `name`, `city` | string | source columns, nullable |
+
+## pfas_locations
+
+One row per measurement location (`location_id`), written to `last_locations.parquet`: `publication_date`,
+`location_id`, `lat`, `lon` and every `<prefix>_distance_min` and `<prefix>_count_*` column of
+`pfas_features`, with the same values. The proximity features depend on the place only, so they are
+attributes of the location; `pfas_features` repeats them on every measurement for the model.
+
+## pfas_publications
+
+One row per publication: `publication_date`, `source_sha256` and `source_key` (the raw file it was made from),
+`feature_columns` (the columns of `pfas_features`, comma-separated) and `published_at`.
+
+## History
+
+Every table above except `pfas_publications` also exists as `<table>_history` with the rows of every
+publication, partitioned by `publication_date`. A publication of the same day replaces the earlier one.
+
+`pfas_import verify` checks all tables: reconciliation of each current table and of its publication in the
+history against the import files, the value rules, `year` = year of `date`, unique and consecutive ranks
+sorted by distance, unique `facility_id` and `location_id` in the dimensions, that every token
+`location_id` exists in `pfas_features`, every token `facility_id` in `pfas_facilities`, every feature
+`location_id` in `pfas_locations`, and that the publication is recorded in `pfas_publications`.
