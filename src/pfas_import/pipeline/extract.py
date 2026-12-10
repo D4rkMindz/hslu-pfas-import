@@ -1,7 +1,10 @@
 """`pfas_import extract`: download the PFAS-Hub dataset to the raw bucket and detect whether it changed.
 
-- streams the parquet from the PFAS hub to raw/last_download.parquet while hashing it
-- compares the hash with the ingestion state and removes the download if it is unchanged
+- streams the parquet from the PFAS hub to raw/last_download.parquet while hashing it, nothing is stored
+  locally on the way
+- compares the hash with the ingestion state (the raw file hash `load` saved last). The Kestra flow skips
+  `transform` and `load` if it is unchanged. The download stays either way: the raw bucket always holds the
+  current snapshot (its older versions are kept by the bucket, infra/storage.tf), so a forced rerun has it.
 """
 import hashlib
 import logging
@@ -85,16 +88,12 @@ def _download(
 
         decision = policy.decide(file_hash, state.previous_sha256())
 
-        if not decision.changed:
-            logger.info("Dataset unchanged; ingestion will be skipped.")
-            files.remove_raw(target_file)
-            logger.info("Removed unchanged download: %s", files.raw_url(target_file))
+        if decision.changed:
+            logger.info("Dataset has changed; ready for transform and load.")
+        else:
+            logger.info("Dataset unchanged; transform and load will be skipped.")
 
-            return DownloadResult(changed=False, sha256=file_hash, size_bytes=size_bytes)
-
-        logger.info("Dataset has changed; ready for validation and import.")
-
-        return DownloadResult(changed=True, sha256=file_hash, size_bytes=size_bytes)
+        return DownloadResult(changed=decision.changed, sha256=file_hash, size_bytes=size_bytes)
 
     except Exception:
         logger.exception("Dataset download or hash comparison failed.")

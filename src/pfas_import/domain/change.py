@@ -1,9 +1,7 @@
-"""Decides whether a dataset differs from the last ingested one (used by `pipeline/extract.py` and
-`pipeline/transform.py`).
+"""Decides whether a dataset differs from the last ingested one (used by `pipeline/extract.py`).
 
-Known bug, kept on purpose until its own fix step: `pipeline/load.py` stores the hash of the import file,
-not of the raw file, so the hashes never match and every run reprocesses. See docs/feature-parity.md,
-"Change detection never matches".
+Both hashes are of the raw file: `extract` hashes the download, `pipeline/load.py` saves the hash of the raw
+file it published.
 """
 from dataclasses import dataclass
 

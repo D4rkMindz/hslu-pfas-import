@@ -38,7 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     transform_parser = subcommands.add_parser(
         "transform",
-        help="Clean up values in `raw-source-file` into `target-file`.",
+        help="Clean up values in `raw-source-file` into `target-file` (always; the Kestra flow decides "
+             "whether to run it).",
     )
     transform_parser.add_argument("-r", "--raw-source-file", type=str, required=False,
                                   help="Source file in S3_RAW_BUCKET, default: last_download.parquet",
@@ -59,6 +60,10 @@ def build_parser() -> argparse.ArgumentParser:
     load_parser.add_argument("--tokens-file", type=str, required=False,
                              help="Facility token file in S3_IMPORT_BUCKET, default: last_facility_tokens.parquet",
                              default=FACILITY_TOKENS_KEY)
+    load_parser.add_argument("-r", "--raw-file", type=str, required=False,
+                             help="Raw file in S3_RAW_BUCKET the features were made from; its hash becomes the "
+                                  "ingestion state. Default: last_download.parquet",
+                             default=RAW_SOURCE_KEY)
 
     verify_parser = subcommands.add_parser(
         "verify",
@@ -98,15 +103,13 @@ def main() -> None:
                 )
             emit(args.command, result, args.output)
         case "transform":
-            with factory.ingestion_state() as state:
-                result = transform.run(
-                    factory.dataset_files(), state, args.raw_source_file, args.target_file,
-                    tokens_file=args.tokens_file,
-                )
+            result = transform.run(
+                factory.dataset_files(), args.raw_source_file, args.target_file, tokens_file=args.tokens_file
+            )
             emit(args.command, result, args.output)
         case "load":
             with factory.publication() as publication:
-                load.run(factory.dataset_files(), publication, args.source_file, args.tokens_file)
+                load.run(factory.dataset_files(), publication, args.source_file, args.tokens_file, args.raw_file)
         case "verify":
             if args.print_sql:
                 sys.exit(verify.print_sql())

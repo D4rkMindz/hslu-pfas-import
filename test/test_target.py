@@ -1,12 +1,19 @@
 """TARGET=local|cloud: required settings per target, the backends `repository/factory.py` picks, and the
 BigQuery ingestion state. No infrastructure: the cloud backends are only constructed, never called."""
+from types import SimpleNamespace
+
+import pandas as pd
 import pytest
+from google.api_core.exceptions import NotFound
+from google.cloud import bigquery
 from pydantic import ValidationError
 from s3fs import S3FileSystem
 
 from pfas_import.config import GCS_S3_ENDPOINT, Settings
 from pfas_import.repository import factory
 from pfas_import.repository.ingestion_state import STATE_TABLE, BigQueryIngestionState
+from pfas_import.storage.base import Layout
+from pfas_import.storage.bigquery import BigQueryStore
 
 CLOUD = {"TARGET": "cloud", "GCP_PROJECT_ID": "my-project", "GCS_HMAC_ACCESS_ID": "id", "GCS_HMAC_SECRET": "s"}
 
@@ -129,8 +136,76 @@ class TestBigQueryIngestionState:
     def test_save_replaces_the_table_with_parameters(self):
         store = FakeBigQuery()
 
-        BigQueryIngestionState(store).save("abc", "last_import.parquet")  # pyright: ignore[reportArgumentType]
+        BigQueryIngestionState(store).save("abc", "last_download.parquet")  # pyright: ignore[reportArgumentType]
 
         (sql, params), = store.queries
         assert f"CREATE OR REPLACE TABLE `p.d.{STATE_TABLE}`" in sql
-        assert params == {"sha256": "abc", "source_key": "last_import.parquet"}
+        assert params == {"sha256": "abc", "source_key": "last_download.parquet"}
+
+
+class FakeClient:
+    """A BigQuery client with at most one existing table; records deletes and the load job config."""
+
+    def __init__(self, existing: bigquery.Table | None = None):
+        self.existing = existing
+        self.deleted: list[str] = []
+        self.job_config: bigquery.LoadJobConfig | None = None
+
+    def get_table(self, table_id):
+        if self.existing is None:
+            raise NotFound(table_id)
+        return self.existing
+
+    def delete_table(self, table_id):
+        self.deleted.append(table_id)
+
+    def load_table_from_dataframe(self, df, destination, job_config):
+        self.job_config = job_config
+        return SimpleNamespace(result=lambda: None)
+
+
+def existing_table(partition_field=None, cluster_by=None) -> bigquery.Table:
+    table = bigquery.Table("p.d.pfas_features")
+    if partition_field:
+        table.time_partitioning = bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.YEAR, field=partition_field)
+    table.clustering_fields = cluster_by
+    return table
+
+
+class TestBigQueryLayout:
+    LAYOUT = Layout(partition_by_year="date", cluster_by=("matrix", "location_id"))
+    DF = pd.DataFrame({"date": pd.to_datetime(["2024-01-01"]), "matrix": ["Groundwater"], "location_id": [0]})
+
+    def test_new_table_is_partitioned_by_year_and_clustered(self):
+        client = FakeClient()
+
+        BigQueryStore(client, "p", "d").replace("pfas_features", self.DF, self.LAYOUT)  # pyright: ignore[reportArgumentType]
+
+        partitioning = client.job_config.time_partitioning  # pyright: ignore[reportOptionalMemberAccess]
+        assert (partitioning.type_, partitioning.field) == ("YEAR", "date")
+        assert client.job_config.clustering_fields == ["matrix", "location_id"]  # pyright: ignore[reportOptionalMemberAccess]
+        assert client.deleted == []
+
+    def test_table_with_the_same_layout_is_truncated_not_dropped(self):
+        client = FakeClient(existing_table("date", ["matrix", "location_id"]))
+
+        BigQueryStore(client, "p", "d").replace("pfas_features", self.DF, self.LAYOUT)  # pyright: ignore[reportArgumentType]
+
+        assert client.deleted == []
+
+    @pytest.mark.parametrize(("partition_field", "cluster_by"), [(None, None), ("date", ["location_id"])])
+    def test_table_with_another_layout_is_dropped_first(self, partition_field, cluster_by):
+        """A load job can't change the layout of an existing table (e.g. the unpartitioned one before)."""
+        client = FakeClient(existing_table(partition_field, cluster_by))
+
+        BigQueryStore(client, "p", "d").replace("pfas_features", self.DF, self.LAYOUT)  # pyright: ignore[reportArgumentType]
+
+        assert client.deleted == ["p.d.pfas_features"]
+
+    def test_no_layout_means_neither(self):
+        client = FakeClient()
+
+        BigQueryStore(client, "p", "d").replace("pfas_ingestion_state", self.DF)  # pyright: ignore[reportArgumentType]
+
+        assert client.job_config.time_partitioning is None  # pyright: ignore[reportOptionalMemberAccess]
+        assert client.job_config.clustering_fields is None  # pyright: ignore[reportOptionalMemberAccess]

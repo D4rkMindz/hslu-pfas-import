@@ -1,58 +1,40 @@
-"""`pfas_import transform`: turn the latest raw download into the feature file in the import bucket.
+"""`pfas_import transform`: turn the latest raw download into the feature files in the import bucket.
 
-- compares the hash of the raw file with the ingestion state
-- if it changed, keeps France, extracts the features and the facility tokens and writes them to
-  import/last_import.parquet and import/last_facility_tokens.parquet
+- reads raw/last_download.parquet from the data lake, only the columns and rows (mainland France) it needs
+- extracts the features and the facility tokens and writes them to import/last_import.parquet and
+  import/last_facility_tokens.parquet
+
+Whether to transform at all is decided by `extract` (source changed) and the Kestra flow (or its `force`
+input), so a manual `pfas_import transform` always transforms.
 """
 import logging
 import time
 from dataclasses import dataclass
 
-from pfas_import.domain.change import ChangePolicy
 from pfas_import.domain.features import RAW_COLUMNS, filter_mainland_france, transform_all
 from pfas_import.repository.files import FACILITY_TOKENS_KEY, DatasetFiles
-from pfas_import.repository.ingestion_state import IngestionStateRepository
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class TransformResult:
-    changed: bool
-    sha256: str
     rows: int
-    token_rows: int = 0
+    token_rows: int
 
 
 def run(
     files: DatasetFiles,
-    state: IngestionStateRepository,
     raw_source_file: str,
     target_file: str,
-    policy: ChangePolicy | None = None,
     tokens_file: str = FACILITY_TOKENS_KEY,
 ) -> TransformResult:
     """Read, transform and write the latest downloaded dataset."""
-    policy = policy or ChangePolicy()
     started_at = time.monotonic()
 
     logger.info("========== process_dataset started ==========")
     logger.info("Source object: %s", files.raw_url(raw_source_file))
 
-    source_sha256 = files.raw_sha256(raw_source_file)
-
-    logger.info("Checking ingestion state")
-    decision = policy.decide(source_sha256, state.previous_sha256())
-
-    if not decision.changed:
-        logger.info("Source unchanged; skipping transformation and publication")
-        logger.info(
-            "========== process_dataset finished: unchanged (%.1f s) ==========",
-            time.monotonic() - started_at,
-        )
-        return TransformResult(changed=False, sha256=source_sha256, rows=0)
-
-    logger.info("Source changed or not yet ingested; processing dataset")
     raw_df = files.read_raw(raw_source_file, columns=RAW_COLUMNS, batch_filter=filter_mainland_france)
     logger.info("Available: %s rows", len(raw_df))
 
@@ -83,4 +65,4 @@ def run(
         time.monotonic() - started_at,
     )
 
-    return TransformResult(changed=True, sha256=source_sha256, rows=len(feature_df), token_rows=len(tokens_df))
+    return TransformResult(rows=len(feature_df), token_rows=len(tokens_df))

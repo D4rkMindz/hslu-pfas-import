@@ -11,6 +11,23 @@ resource "google_storage_bucket" "data" {
   # The data is reproducible from the source, so `make tf-destroy` may delete it (after confirmation).
   force_destroy = true
 
+  # The source only serves its current snapshot and the pipeline overwrites one key per file, so the old
+  # versions are the history: of the raw data (raw) and of what was published (import). Keeps the last 12
+  # older versions of each file, a year of monthly runs.
+  versioning {
+    enabled = true
+  }
+
+  lifecycle_rule {
+    condition {
+      num_newer_versions = 12
+      with_state         = "ARCHIVED"
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
   depends_on = [google_project_service.services]
 }
 

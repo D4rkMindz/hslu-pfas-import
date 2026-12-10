@@ -16,7 +16,7 @@ import psycopg
 from psycopg import sql
 
 from pfas_import.domain.sql_dialect import POSTGRES
-from pfas_import.storage.base import FeatureStore
+from pfas_import.storage.base import NO_LAYOUT, FeatureStore, Layout
 
 logger = logging.getLogger(__name__)
 
@@ -148,8 +148,9 @@ class PostgresStore(FeatureStore):
     def query(self, sql: str) -> list[Sequence[Any]]:
         return self.conn.execute(sql).fetchall()  # pyright: ignore[reportArgumentType]
 
-    def replace(self, table: str, df: pd.DataFrame) -> None:
-        """Atomically rebuild `table` from `df` (staging table, then drop and recreate)."""
+    def replace(self, table: str, df: pd.DataFrame, layout: Layout = NO_LAYOUT) -> None:
+        """Atomically rebuild `table` from `df` (staging table, then drop and recreate). `layout` is for
+        BigQuery only: the local tables are small and only used for development."""
 
         if len(df.columns) == 0:
             raise ValueError("Feature DataFrame contains no columns.")

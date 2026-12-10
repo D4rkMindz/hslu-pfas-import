@@ -15,7 +15,7 @@ from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 
 from pfas_import.domain.sql_dialect import BIGQUERY
-from pfas_import.storage.base import FeatureStore
+from pfas_import.storage.base import NO_LAYOUT, FeatureStore, Layout
 
 logger = logging.getLogger(__name__)
 
@@ -55,16 +55,24 @@ class BigQueryStore(FeatureStore):
         )
         return [tuple(row.values()) for row in self.client.query(sql, job_config=job_config).result()]
 
-    def replace(self, table: str, df: pd.DataFrame) -> None:
-        """Replace the table with `df` in one load job.
+    def replace(self, table: str, df: pd.DataFrame, layout: Layout = NO_LAYOUT) -> None:
+        """Replace the table with `df` in one load job, partitioned and clustered as `layout` says.
 
         WRITE_TRUNCATE only takes effect once the job succeeds, so a failed load leaves the previous
         table intact - the BigQuery equivalent of the atomic rebuild in `storage/postgres.py`.
         """
         destination = self.table_id(table)
+        partitioning = (
+            bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.YEAR, field=layout.partition_by_year)
+            if layout.partition_by_year
+            else None
+        )
+        self._drop_if_layout_changed(destination, partitioning, layout.cluster_by)
         job_config = bigquery.LoadJobConfig(
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
             autodetect=True,
+            time_partitioning=partitioning,
+            clustering_fields=list(layout.cluster_by) or None,
         )
 
         logger.info("Starting BigQuery load: %s rows -> %s", len(df), destination)
@@ -73,3 +81,24 @@ class BigQueryStore(FeatureStore):
         self.client.load_table_from_dataframe(df, destination, job_config=job_config).result()
 
         logger.info("BigQuery load completed: %s rows in %.1f s", len(df), time.monotonic() - started_at)
+
+    def _drop_if_layout_changed(
+        self, destination: str, partitioning: bigquery.TimePartitioning | None, cluster_by: tuple[str, ...]
+    ) -> None:
+        """A load job can't change the partitioning or clustering of an existing table, so a table with
+        another layout is dropped first. Only happens once after a layout change, and only then is the
+        replacement not atomic."""
+        try:
+            existing = self.client.get_table(destination)
+        except NotFound:
+            return
+
+        def spec(p: bigquery.TimePartitioning | None) -> tuple[str, str | None] | None:
+            return (p.type_, p.field) if p else None
+
+        same_clustering = tuple(existing.clustering_fields or ()) == cluster_by
+        if spec(existing.time_partitioning) == spec(partitioning) and same_clustering:
+            return
+
+        logger.warning("Layout of %s changed; dropping it before the load (not atomic this once)", destination)
+        self.client.delete_table(destination)

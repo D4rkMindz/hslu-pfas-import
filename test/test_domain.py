@@ -16,8 +16,8 @@ from pfas_import.domain.errors import (
 )
 from pfas_import.domain.features import RAW_COLUMNS, transform
 from pfas_import.domain.sql_dialect import BIGQUERY, POSTGRES
-from pfas_import.repository.features import FeatureRepository
-from pfas_import.storage.base import FeatureStore
+from pfas_import.repository.features import FACILITY_TOKENS_TABLE, FeatureRepository
+from pfas_import.storage.base import NO_LAYOUT, FeatureStore, Layout
 
 
 class TestChangePolicy:
@@ -134,7 +134,7 @@ class RecordingStore(FeatureStore):
     dialect = POSTGRES
 
     def __init__(self):
-        self.replaced: list[tuple[str, pd.DataFrame]] = []
+        self.replaced: list[tuple[str, pd.DataFrame, Layout]] = []
 
     def describe(self, table: str) -> str:
         return f"recording {table}"
@@ -148,8 +148,8 @@ class RecordingStore(FeatureStore):
     def query(self, sql: str) -> list[Sequence[Any]]:
         return []
 
-    def replace(self, table: str, df: pd.DataFrame) -> None:
-        self.replaced.append((table, df))
+    def replace(self, table: str, df: pd.DataFrame, layout: Layout = NO_LAYOUT) -> None:
+        self.replaced.append((table, df, layout))
 
 
 class TestFeatureRepositoryReplace:
@@ -168,6 +168,14 @@ class TestFeatureRepositoryReplace:
         FeatureRepository(store).replace(df)
 
         assert len(store.replaced) == 1
-        table, passed = store.replaced[0]
+        table, passed, layout = store.replaced[0]
         assert table == "pfas_features"
         assert passed is df
+        assert layout == Layout(partition_by_year="date", cluster_by=("matrix", "location_id"))
+
+    def test_tokens_are_clustered_by_location_only(self):
+        store = RecordingStore()
+
+        FeatureRepository(store, FACILITY_TOKENS_TABLE).replace(pd.DataFrame({"location_id": [0]}))
+
+        assert store.replaced[0][2] == Layout(cluster_by=("location_id",))
