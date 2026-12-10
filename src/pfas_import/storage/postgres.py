@@ -4,6 +4,7 @@
 The connection opens on first use, so a step that only needs the database after a long download
 does not hold an idle connection during it.
 """
+import datetime as dt
 import logging
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -89,8 +90,25 @@ def postgres_type(series: pd.Series) -> str:
         if isinstance(dtype, pd.DatetimeTZDtype):
             return "TIMESTAMPTZ"
         return "TIMESTAMP"
+    if pd.api.types.infer_dtype(series, skipna=True) == "date":
+        return "DATE"
 
     return "TEXT"
+
+
+def _columns(df: pd.DataFrame) -> list[str]:
+    if len(df.columns) == 0:
+        raise ValueError("Feature DataFrame contains no columns.")
+
+    if not df.columns.is_unique:
+        raise ValueError("Feature DataFrame contains duplicate column names.")
+
+    columns = [str(column) for column in df.columns]
+
+    if any(not column or "\x00" in column for column in columns):
+        raise ValueError("Feature DataFrame contains an invalid column name.")
+
+    return columns
 
 
 class PostgresStore(FeatureStore):
@@ -152,17 +170,7 @@ class PostgresStore(FeatureStore):
         """Atomically rebuild `table` from `df` (staging table, then drop and recreate). `layout` is for
         BigQuery only: the local tables are small and only used for development."""
 
-        if len(df.columns) == 0:
-            raise ValueError("Feature DataFrame contains no columns.")
-
-        if not df.columns.is_unique:
-            raise ValueError("Feature DataFrame contains duplicate column names.")
-
-        columns = [str(column) for column in df.columns]
-
-        if any(not column or "\x00" in column for column in columns):
-            raise ValueError("Feature DataFrame contains an invalid column name.")
-
+        columns = _columns(df)
         staging_table = f"_{table}_staging"
         target = sql.Identifier(self.schema, table)
 
@@ -202,33 +210,7 @@ class PostgresStore(FeatureStore):
                 )
             )
 
-            copy_statement = sql.SQL("COPY {} ({}) FROM STDIN").format(
-                sql.Identifier(staging_table),
-                column_list,
-            )
-
-            copy_started_at = time.monotonic()
-            logger.info("Starting PostgreSQL COPY: %s rows", len(df))
-
-            with self.conn.cursor().copy(copy_statement) as copy:
-                for i, row in enumerate(dataframe_rows(df), start=1):
-                    copy.write_row(row)
-
-                    if i % COPY_LOG_INTERVAL == 0:
-                        logger.info(
-                            "PostgreSQL COPY progress: %s / %s rows "
-                            "(%.1f%%, %.1f s)",
-                            i,
-                            len(df),
-                            100 * i / len(df),
-                            time.monotonic() - copy_started_at,
-                        )
-
-            logger.info(
-                "PostgreSQL COPY completed: %s rows in %.1f s",
-                len(df),
-                time.monotonic() - copy_started_at,
-            )
+            self._copy(sql.Identifier(staging_table), column_list, df)
 
             logger.info(
                 "Rebuilding production table %s.%s from current DataFrame schema",
@@ -276,3 +258,45 @@ class PostgresStore(FeatureStore):
                     sql.Identifier(staging_table),
                 )
             )
+
+    def replace_partition(
+        self, table: str, df: pd.DataFrame, column: str, value: dt.date, layout: Layout = NO_LAYOUT
+    ) -> None:
+        """DELETE the rows of `value`, then COPY `df`, in one transaction. No partitions: the local tables
+        are small and only used for development."""
+        columns = _columns(df)
+        target = sql.Identifier(self.schema, table)
+        definitions = [
+            sql.SQL("{} {}").format(sql.Identifier(c), sql.SQL(postgres_type(df[c]))) for c in columns
+        ]
+
+        with self.transaction():
+            self.conn.execute(sql.SQL("CREATE TABLE IF NOT EXISTS {} ({})").format(target, sql.SQL(", ").join(definitions)))
+            for definition in definitions:
+                self.conn.execute(sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {}").format(target, definition))
+            deleted = self.conn.execute(
+                sql.SQL("DELETE FROM {} WHERE {} = %s").format(target, sql.Identifier(column)), (value,)
+            ).rowcount
+            logger.info("Replacing %s rows of %s = %s in %s.%s", deleted, column, value, self.schema, table)
+            self._copy(target, sql.SQL(", ").join(sql.Identifier(c) for c in columns), df)
+
+    def _copy(self, target: sql.Composable, column_list: sql.Composable, df: pd.DataFrame) -> None:
+        copy_statement = sql.SQL("COPY {} ({}) FROM STDIN").format(target, column_list)
+
+        copy_started_at = time.monotonic()
+        logger.info("Starting PostgreSQL COPY: %s rows", len(df))
+
+        with self.conn.cursor().copy(copy_statement) as copy:
+            for i, row in enumerate(dataframe_rows(df), start=1):
+                copy.write_row(row)
+
+                if i % COPY_LOG_INTERVAL == 0:
+                    logger.info(
+                        "PostgreSQL COPY progress: %s / %s rows (%.1f%%, %.1f s)",
+                        i,
+                        len(df),
+                        100 * i / len(df),
+                        time.monotonic() - copy_started_at,
+                    )
+
+        logger.info("PostgreSQL COPY completed: %s rows in %.1f s", len(df), time.monotonic() - copy_started_at)

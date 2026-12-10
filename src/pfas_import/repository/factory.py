@@ -11,14 +11,21 @@ from fsspec.implementations.local import LocalFileSystem
 
 from pfas_import import logging_setup
 from pfas_import.config import GCS_S3_ENDPOINT, Target, get_settings
-from pfas_import.repository.features import FACILITY_TOKENS_TABLE, FeatureRepository
+from pfas_import.repository.features import (
+    FACILITIES_TABLE,
+    FACILITY_TOKENS_TABLE,
+    LOCATIONS_TABLE,
+    FeatureRepository,
+)
 from pfas_import.repository.files import DatasetFiles
 from pfas_import.repository.ingestion_state import (
+    STATE_TABLE,
     BigQueryIngestionState,
     IngestionStateRepository,
     PostgresIngestionState,
 )
 from pfas_import.source.pfas_hub import PfasHubSource
+from pfas_import.storage.base import FeatureStore
 from pfas_import.storage.object_store import ObjectStore
 from pfas_import.storage.postgres import PostgresStore, connect
 
@@ -29,20 +36,33 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class Publication:
-    """Where `load` publishes: the features, the facility tokens and the ingestion state, in the same store."""
+class PublishedTables:
+    """The published tables, in the same store. `verify` reads them back."""
 
     features: FeatureRepository
     facility_tokens: FeatureRepository
-    state: IngestionStateRepository
+    facilities: FeatureRepository
+    locations: FeatureRepository
+    # pfas_publications, read through the same interface as the tables
+    publications: FeatureRepository
+
+    @classmethod
+    def of(cls, store: FeatureStore) -> PublishedTables:
+        return cls(
+            FeatureRepository(store),
+            FeatureRepository(store, FACILITY_TOKENS_TABLE),
+            FeatureRepository(store, FACILITIES_TABLE),
+            FeatureRepository(store, LOCATIONS_TABLE),
+            FeatureRepository(store, STATE_TABLE),
+        )
 
 
 @dataclass(frozen=True)
-class PublishedTables:
-    """What `verify` reads back: both published tables, in the same store."""
+class Publication:
+    """Where `load` publishes: the tables and the ingestion state, in the same store."""
 
-    features: FeatureRepository
-    facility_tokens: FeatureRepository
+    tables: PublishedTables
+    state: IngestionStateRepository
 
 
 def configure_logging(mode: logging_setup.OutputMode) -> None:
@@ -158,15 +178,11 @@ def publication() -> Iterator[Publication]:
     writes both in one transaction."""
     if target() == "cloud":
         with _bigquery() as store:
-            yield Publication(
-                FeatureRepository(store), FeatureRepository(store, FACILITY_TOKENS_TABLE), BigQueryIngestionState(store)
-            )
+            yield Publication(PublishedTables.of(store), BigQueryIngestionState(store))
         return
 
     with _postgres() as store:
-        yield Publication(
-            FeatureRepository(store), FeatureRepository(store, FACILITY_TOKENS_TABLE), PostgresIngestionState(store)
-        )
+        yield Publication(PublishedTables.of(store), PostgresIngestionState(store))
 
 
 @contextmanager
@@ -181,8 +197,8 @@ def published_tables() -> Iterator[PublishedTables]:
     """Both published tables on one store connection. `local` = PostgreSQL, `cloud` = BigQuery."""
     if target() == "cloud":
         with _bigquery() as store:
-            yield PublishedTables(FeatureRepository(store), FeatureRepository(store, FACILITY_TOKENS_TABLE))
+            yield PublishedTables.of(store)
         return
 
     with _postgres() as store:
-        yield PublishedTables(FeatureRepository(store), FeatureRepository(store, FACILITY_TOKENS_TABLE))
+        yield PublishedTables.of(store)

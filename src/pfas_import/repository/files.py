@@ -9,8 +9,10 @@ from pfas_import.storage.object_store import ObjectStore
 
 RAW_SOURCE_KEY: str = "last_download.parquet"
 IMPORT_SOURCE_KEY: str = "last_import.parquet"
-# The facility tokens of the same transform run, published as their own table.
+# The other tables of the same transform run, each published as its own table.
 FACILITY_TOKENS_KEY: str = "last_facility_tokens.parquet"
+FACILITIES_KEY: str = "last_facilities.parquet"
+LOCATIONS_KEY: str = "last_locations.parquet"
 
 
 class DatasetFiles:

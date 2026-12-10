@@ -1,14 +1,20 @@
 """Implements the whole data transformation process.
 
-`transform_all` builds the two published tables from the raw dataset:
+`transform_all` builds the four published tables from the raw dataset, each with the `publication_date` of
+the run as its first column:
 
-- `features` (pfas_features): one row per measurement with the nearest-source distances and band counts
-  per source group, plus `year` and `location_id`
-- `facility_tokens` (pfas_facility_tokens): one row per (location, rank) for the K_FACILITIES nearest
-  facilities within MAX_FACILITY_KM, the input of the facility transformer in `pfas_trace`
+- `features` (pfas_features, the fact table): one row per measurement with the nearest-source distances and
+  band counts per source group, plus `year` and `location_id`
+- `facility_tokens` (pfas_facility_tokens, a bridge): one row per (location, rank) for the K_FACILITIES
+  nearest facilities within MAX_FACILITY_KM, with their `facility_id`; the input of the facility transformer
+  in `pfas_trace`
+- `facilities` (pfas_facilities, a dimension): one row per PFAS source facility, key `facility_id`
+- `locations` (pfas_locations, a dimension): one row per measurement location, key `location_id`, with the
+  proximity features (they depend on the place only)
 
 `transform` returns only the features, for callers that need just that table.
 """
+import datetime as dt
 import logging
 import re
 from dataclasses import dataclass
@@ -43,6 +49,9 @@ MEASUREMENT_COLUMNS: list[str] = [
     "date", "year", "lat", "lon", "name", "city", "pfas_sum", "matrix", "unit", "type", "sector",
 ]
 LOCATION_ID_COLUMN: str = "location_id"
+FACILITY_ID_COLUMN: str = "facility_id"
+# The key of a publication: every row of every published table carries the day of its transform run.
+PUBLICATION_DATE_COLUMN: str = "publication_date"
 # The raw columns transform_all reads. The others are mostly free text (details, pfas_values, source_text)
 # that took ~3 GB in memory and got the task OOM-killed.
 RAW_COLUMNS: list[str] = ["category", "country", *MEASUREMENT_COLUMNS]
@@ -58,16 +67,22 @@ PRESUMPTIVE_CATEGORY: str = "Presumptive"
 TIER1_GROUPS: dict[str, str] = {PRODUCER_CATEGORY: "producer", USER_CATEGORY: "user"}
 FACILITY_TOKEN_COLUMNS: list[str] = [
     LOCATION_ID_COLUMN, "rank", "source_group", "category", "type",
-    "distance_km", "bearing_sin", "bearing_cos",
+    "distance_km", "bearing_sin", "bearing_cos", FACILITY_ID_COLUMN,
 ]
+# Sorted by these, so ties in distance always resolve to the same facility order and `facility_id`.
+FACILITY_SORT_COLUMNS: list[str] = ["lat", "lon", "source_group", "category", "type"]
+FACILITY_COLUMNS: list[str] = [FACILITY_ID_COLUMN, *FACILITY_SORT_COLUMNS, "sector", "name", "city"]
 
 
 @dataclass(frozen=True)
 class TransformOutput:
-    """Both published tables of one transform run; they share `location_id`."""
+    """The published tables of one transform run: features, tokens and locations share `location_id`,
+    tokens and facilities `facility_id`. Both ids are only stable within one publication."""
 
     features: pd.DataFrame
     facility_tokens: pd.DataFrame
+    facilities: pd.DataFrame
+    locations: pd.DataFrame
 
 
 def filter_mainland_france(df: pd.DataFrame) -> pd.DataFrame:
@@ -403,7 +418,7 @@ def _add_location_ids(feature_df: pd.DataFrame) -> None:
 
 
 def _facilities(df: pd.DataFrame) -> pd.DataFrame:
-    """All facilities with valid coordinates: lat, lon, source_group, category, type."""
+    """All facilities with valid coordinates (FACILITY_COLUMNS); `facility_id` is the row number 0..n-1."""
     tier1 = df.loc[df["category"].isin(list(TIER1_GROUPS))].copy()
     tier1["source_group"] = tier1["category"].map(TIER1_GROUPS)
 
@@ -418,12 +433,12 @@ def _facilities(df: pd.DataFrame) -> pd.DataFrame:
             facilities["lat"].between(-90, 90)
             & facilities["lon"].between(-180, 180)
     )
-    facilities = facilities.loc[valid, ["lat", "lon", "source_group", "category", "type"]]
-    facilities["type"] = facilities["type"].astype("string").str.strip()
-    # Sorted so that ties in distance always resolve to the same facility order.
-    return facilities.sort_values(
-        ["lat", "lon", "source_group", "category", "type"], kind="mergesort"
-    ).reset_index(drop=True)
+    facilities = facilities.loc[valid, FACILITY_COLUMNS[1:]]
+    for column in ("source_group", "category", "type", "sector", "name", "city"):
+        facilities[column] = facilities[column].astype("string").str.strip()
+    facilities = facilities.sort_values(FACILITY_SORT_COLUMNS, kind="mergesort").reset_index(drop=True)
+    facilities.insert(0, FACILITY_ID_COLUMN, np.arange(len(facilities), dtype=np.int64))
+    return facilities
 
 
 def _bearings(from_rad: np.ndarray, to_rad: np.ndarray) -> np.ndarray:
@@ -440,7 +455,7 @@ def _bearings(from_rad: np.ndarray, to_rad: np.ndarray) -> np.ndarray:
     )
 
 
-def _facility_tokens(mainland_df: pd.DataFrame, feature_df: pd.DataFrame) -> pd.DataFrame:
+def _facility_tokens(facilities: pd.DataFrame, feature_df: pd.DataFrame) -> pd.DataFrame:
     """Long table of the K_FACILITIES nearest facilities within MAX_FACILITY_KM per measurement location.
 
     One row per (location_id, rank), rank 1 = nearest. Locations without a facility in range have no
@@ -451,11 +466,10 @@ def _facility_tokens(mainland_df: pd.DataFrame, feature_df: pd.DataFrame) -> pd.
         .drop_duplicates(LOCATION_ID_COLUMN)
         .sort_values(LOCATION_ID_COLUMN)
     )
-    facilities = _facilities(mainland_df)
     empty = pd.DataFrame({column: pd.Series(dtype=dtype) for column, dtype in (
         (LOCATION_ID_COLUMN, "int64"), ("rank", "int64"), ("source_group", "string"),
         ("category", "string"), ("type", "string"), ("distance_km", "float64"),
-        ("bearing_sin", "float64"), ("bearing_cos", "float64"),
+        ("bearing_sin", "float64"), ("bearing_cos", "float64"), (FACILITY_ID_COLUMN, "int64"),
     )})
     if facilities.empty or locations.empty:
         return empty
@@ -487,6 +501,7 @@ def _facility_tokens(mainland_df: pd.DataFrame, feature_df: pd.DataFrame) -> pd.
             "distance_km": distances_km[rows, slots],
             "bearing_sin": np.sin(bearings),
             "bearing_cos": np.cos(bearings),
+            FACILITY_ID_COLUMN: chosen[FACILITY_ID_COLUMN].to_numpy(),
         }))
 
     tokens = pd.concat(parts, ignore_index=True) if parts else empty
@@ -495,8 +510,22 @@ def _facility_tokens(mainland_df: pd.DataFrame, feature_df: pd.DataFrame) -> pd.
     return tokens[FACILITY_TOKEN_COLUMNS]
 
 
-def transform_all(df: pd.DataFrame) -> TransformOutput:
-    """Extract the feature table and the facility tokens from the raw dataset."""
+def _locations(feature_df: pd.DataFrame) -> pd.DataFrame:
+    """One row per `location_id`: its coordinates and proximity features, as in the feature table."""
+    location_columns = [
+        LOCATION_ID_COLUMN, "lat", "lon",
+        *(c for c in feature_df.columns if c not in MEASUREMENT_COLUMNS and c != LOCATION_ID_COLUMN),
+    ]
+    return (
+        feature_df[location_columns]
+        .drop_duplicates(LOCATION_ID_COLUMN)
+        .sort_values(LOCATION_ID_COLUMN)
+        .reset_index(drop=True)
+    )
+
+
+def transform_all(df: pd.DataFrame, publication_date: dt.date | None = None) -> TransformOutput:
+    """Extract the published tables from the raw dataset; `publication_date` defaults to today (UTC)."""
     mainland_df = filter_mainland_france(df)
     logger.info("Mainland France filter: keeping %s of %s records", len(mainland_df), len(df))
 
@@ -512,7 +541,8 @@ def transform_all(df: pd.DataFrame) -> TransformOutput:
     _add_location_ids(feature_df)
 
     logger.info("Starting facility token extraction...")
-    tokens_df = _facility_tokens(mainland_df, feature_df)
+    facilities_df = _facilities(mainland_df)
+    tokens_df = _facility_tokens(facilities_df, feature_df)
     del mainland_df # reduce RAM usage
     logger.info(
         "Facility tokens: %s rows for %s of %s locations",
@@ -522,8 +552,16 @@ def transform_all(df: pd.DataFrame) -> TransformOutput:
     logger.info("Compressing dataframes...")
     feature_df = _compress_dataframe(feature_df)
     tokens_df = _compress_dataframe(tokens_df)
+    # From the compressed features, so a location has exactly the values of its measurements.
+    locations_df = _locations(feature_df)
 
-    return TransformOutput(features=feature_df, facility_tokens=tokens_df)
+    publication_date = publication_date or dt.datetime.now(dt.UTC).date()
+    tables = (feature_df, tokens_df, facilities_df, locations_df)
+    for table in tables:
+        table.insert(0, PUBLICATION_DATE_COLUMN, [publication_date] * len(table))
+    logger.info("Publication %s: %s facilities, %s locations", publication_date, len(facilities_df), len(locations_df))
+
+    return TransformOutput(*tables)
 
 
 def transform(df: pd.DataFrame) -> pd.DataFrame:

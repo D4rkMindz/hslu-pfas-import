@@ -1,5 +1,6 @@
 """The steps extract and load against a local object store: change detection compares the same hash that
 `load` saves, so an unchanged source is detected after a publication."""
+import datetime as dt
 import hashlib
 from contextlib import contextmanager, nullcontext
 
@@ -8,8 +9,15 @@ import pytest
 from fsspec.implementations.local import LocalFileSystem
 
 from pfas_import.pipeline import extract, load
-from pfas_import.repository.factory import Publication
-from pfas_import.repository.files import FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY, RAW_SOURCE_KEY, DatasetFiles
+from pfas_import.repository.factory import Publication, PublishedTables
+from pfas_import.repository.files import (
+    FACILITIES_KEY,
+    FACILITY_TOKENS_KEY,
+    IMPORT_SOURCE_KEY,
+    LOCATIONS_KEY,
+    RAW_SOURCE_KEY,
+    DatasetFiles,
+)
 from pfas_import.source.pfas_hub import DownloadStream
 from pfas_import.storage.object_store import ObjectStore
 
@@ -49,18 +57,19 @@ class FakeState:
     def previous_sha256(self) -> str | None:
         return self.previous
 
-    def save(self, sha256: str, source_key: str) -> None:
+    def save(self, publication_date, sha256: str, source_key: str, feature_columns) -> None:
         self.previous, self.key = sha256, source_key
+        self.publication_date, self.feature_columns = publication_date, list(feature_columns)
 
 
 class FakeTable:
     name = "fake table"
 
     def __init__(self):
-        self.replaced: list[pd.DataFrame] = []
+        self.published: list[pd.DataFrame] = []
 
-    def replace(self, df: pd.DataFrame) -> None:
-        self.replaced.append(df)
+    def publish(self, df: pd.DataFrame) -> None:
+        self.published.append(df)
 
 
 @pytest.fixture
@@ -110,16 +119,25 @@ def test_no_download_compares_the_raw_file_in_the_bucket(files):
     assert not extract.run(BrokenSource(), files, FakeState(result.sha256), RAW_SOURCE_KEY, download=False).changed
 
 
-def test_load_saves_the_raw_hash_that_extract_compares(files):
+def test_load_publishes_every_table_and_records_the_publication(files):
+    """The record holds the raw hash that extract compares."""
     state = FakeState()
     extract.run(FakeSource(), files, state, RAW_SOURCE_KEY)
-    files.write_import(IMPORT_SOURCE_KEY, pd.DataFrame({"pfas_sum": [1.0]}))
-    files.write_import(FACILITY_TOKENS_KEY, pd.DataFrame({"location_id": [0]}))
-    features, tokens = FakeTable(), FakeTable()
+    day = dt.date(2026, 12, 1)
+    for key, column in (
+        (IMPORT_SOURCE_KEY, "pfas_sum"), (FACILITY_TOKENS_KEY, "rank"), (FACILITIES_KEY, "facility_id"),
+        (LOCATIONS_KEY, "location_id"),
+    ):
+        files.write_import(key, pd.DataFrame({"publication_date": [day], column: [1]}))
+    tables = PublishedTables(FakeTable(), FakeTable(), FakeTable(), FakeTable(), FakeTable())  # pyright: ignore[reportArgumentType]
 
-    load.run(files, Publication(features, tokens, state))  # pyright: ignore[reportArgumentType]
+    load.run(files, Publication(tables, state))  # pyright: ignore[reportArgumentType]
 
-    assert (len(features.replaced), len(tokens.replaced)) == (1, 1)
-    assert state.key == RAW_SOURCE_KEY
+    published = [t.published for t in (tables.features, tables.facility_tokens, tables.facilities, tables.locations)]
+    assert [len(p) for p in published] == [1, 1, 1, 1]
+    assert published[2][0].columns.tolist() == ["publication_date", "facility_id"]
+    assert (state.publication_date, state.key, state.feature_columns) == (
+        day, RAW_SOURCE_KEY, ["publication_date", "pfas_sum"]
+    )
     assert not extract.run(FakeSource(), files, state, RAW_SOURCE_KEY).changed
     assert extract.run(FakeSource(b"next month"), files, state, RAW_SOURCE_KEY).changed

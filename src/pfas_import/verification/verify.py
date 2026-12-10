@@ -1,7 +1,7 @@
-"""`pfas_import verify`: checks that the published feature table and facility token table are complete
-and plausible.
+"""`pfas_import verify`: checks that the published tables are complete and plausible: the features, the
+facility tokens, the facilities and the locations, each current and in its history, and the publication record.
 
-Runs on its own at any time: it reads the two import files and the two published tables, nothing else.
+Runs on its own at any time: it reads the four import files and the published tables, nothing else.
 Exit code 1 if an error check fails; warnings are only logged.
 """
 import datetime as dt
@@ -16,7 +16,7 @@ import pandas as pd
 
 from pfas_import.domain.sql_dialect import Dialect
 from pfas_import.repository import factory
-from pfas_import.repository.files import FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY
+from pfas_import.repository.files import FACILITIES_KEY, FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY, LOCATIONS_KEY
 from pfas_import.verification import checks
 from pfas_import.verification.checks import CheckResult, Severity
 
@@ -33,6 +33,10 @@ class PublishedTable(Protocol):
         ...
 
     def query(self, sql: str) -> list[Sequence[Any]]: ...
+
+    def history(self) -> PublishedTable:
+        """The table with every publication."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,9 @@ class VerifyResult:
 class PublishedTables(Protocol):
     features: PublishedTable
     facility_tokens: PublishedTable
+    facilities: PublishedTable
+    locations: PublishedTable
+    publications: PublishedTable
 
 
 def open_targets() -> AbstractContextManager[PublishedTables]:
@@ -68,47 +75,15 @@ def _today(today: dt.date | None) -> dt.date:
     return today or dt.datetime.now(dt.UTC).date()
 
 
-def run(target: PublishedTable, expected: pd.DataFrame, today: dt.date | None = None) -> list[CheckResult]:
-    """All checks of `target` against the import file content `expected`."""
-    table_columns = target.columns()
-    if not table_columns:
-        return [CheckResult("published table exists", Severity.ERROR, 1, f"{target.name} not found")]
-
-    results = [CheckResult("published table exists", Severity.ERROR, 0)]
-    results += checks.check_schema(table_columns)
-
+def _reconcile(
+    target: PublishedTable, source: str, table_columns: list[str], expected: pd.DataFrame, label: str = ""
+) -> list[CheckResult]:
+    """Reconciliation of `source` (the table or one publication of its history) with the import file."""
     file_columns = [str(c) for c in expected.columns]
     common = [c for c in file_columns if c in table_columns]
     numeric = [c for c in checks.numeric_columns(expected) if c in common]
-    row = target.query(checks.reconciliation_sql(target.table_sql, common, numeric, target.dialect))[0]
-    results += checks.compare(
-        file_columns,
-        table_columns,
-        checks.file_aggregates(expected, common, numeric),
-        checks.table_aggregates(row, common, numeric),
-    )
-
-    results += checks.rule_results(
-        target.query(checks.rule_checks_sql(target.table_sql, table_columns, target.dialect, _today(today)))
-    )
-    return results
-
-
-def run_tokens(target: PublishedTable, expected: pd.DataFrame, features_table_sql: str) -> list[CheckResult]:
-    """All checks of the facility token table `target` against its import file content `expected`."""
-    label = checks.TOKEN_LABEL
-    table_columns = target.columns()
-    if not table_columns:
-        return [CheckResult(f"{label}published table exists", Severity.ERROR, 1, f"{target.name} not found")]
-
-    results = [CheckResult(f"{label}published table exists", Severity.ERROR, 0)]
-    results += checks.check_token_schema(table_columns)
-
-    file_columns = [str(c) for c in expected.columns]
-    common = [c for c in file_columns if c in table_columns]
-    numeric = [c for c in checks.numeric_columns(expected) if c in common]
-    row = target.query(checks.reconciliation_sql(target.table_sql, common, numeric, target.dialect))[0]
-    results += checks.compare(
+    row = target.query(checks.reconciliation_sql(source, common, numeric, target.dialect))[0]
+    return checks.compare(
         file_columns,
         table_columns,
         checks.file_aggregates(expected, common, numeric),
@@ -116,10 +91,118 @@ def run_tokens(target: PublishedTable, expected: pd.DataFrame, features_table_sq
         label=label,
     )
 
-    rules_sql = checks.token_rule_checks_sql(target.table_sql, features_table_sql, table_columns, target.dialect)
+
+def _exists(target: PublishedTable, columns: list[str], label: str) -> CheckResult:
+    return CheckResult(f"{label}published table exists", Severity.ERROR, 0 if columns else 1,
+                       "" if columns else f"{target.name} not found")
+
+
+def run(
+    target: PublishedTable, expected: pd.DataFrame, today: dt.date | None = None, locations_table_sql: str | None = None
+) -> list[CheckResult]:
+    """All checks of `target` against the import file content `expected`; with `locations_table_sql`, also
+    that every location_id exists in the location table."""
+    table_columns = target.columns()
+    if not table_columns:
+        return [_exists(target, table_columns, "")]
+
+    results = [_exists(target, table_columns, "")]
+    results += checks.check_schema(table_columns)
+    results += _reconcile(target, target.table_sql, table_columns, expected)
+    results += checks.rule_results(
+        target.query(checks.rule_checks_sql(target.table_sql, table_columns, target.dialect, _today(today)))
+    )
+    if locations_table_sql and "location_id" in table_columns:
+        results += checks.rule_results(target.query(checks.references_sql(
+            target.table_sql, "location_id", locations_table_sql, target.dialect,
+            "every location_id exists in the location table",
+        )))
+    return results
+
+
+def run_tokens(
+    target: PublishedTable, expected: pd.DataFrame, features_table_sql: str, facilities_table_sql: str | None = None
+) -> list[CheckResult]:
+    """All checks of the facility token table `target` against its import file content `expected`."""
+    label = checks.TOKEN_LABEL
+    table_columns = target.columns()
+    if not table_columns:
+        return [_exists(target, table_columns, label)]
+
+    results = [_exists(target, table_columns, label)]
+    results += checks.check_token_schema(table_columns)
+    results += _reconcile(target, target.table_sql, table_columns, expected, label)
+
+    rules_sql = checks.token_rule_checks_sql(
+        target.table_sql, features_table_sql, table_columns, target.dialect, facilities_table_sql
+    )
     if rules_sql:
         results += checks.rule_results(target.query(rules_sql))
     return results
+
+
+def run_dimension(
+    target: PublishedTable,
+    expected: pd.DataFrame,
+    label: str,
+    key: str,
+    required: Sequence[str],
+    not_null: Sequence[str],
+) -> list[CheckResult]:
+    """All checks of a dimension table (facilities, locations) against its import file content `expected`."""
+    table_columns = target.columns()
+    if not table_columns:
+        return [_exists(target, table_columns, label)]
+
+    results = [_exists(target, table_columns, label)]
+    results += checks.check_columns(table_columns, required, label)
+    results += _reconcile(target, target.table_sql, table_columns, expected, label)
+    rules_sql = checks.dimension_rule_checks_sql(target.table_sql, table_columns, target.dialect, label, key, not_null)
+    if rules_sql:
+        results += checks.rule_results(target.query(rules_sql))
+    return results
+
+
+def run_history(target: PublishedTable, expected: pd.DataFrame, label: str) -> list[CheckResult]:
+    """The publication of the import file in the history of `target` equals the file. The history may have
+    more columns: those of earlier publications."""
+    history = target.history()
+    label = f"{label}{checks.HISTORY_LABEL}"
+    history_columns = history.columns()
+    if not history_columns:
+        return [_exists(history, history_columns, label)]
+
+    file_columns = [str(c) for c in expected.columns]
+    publication_date = expected[checks.PUBLICATION_DATE].iloc[0]
+    return [_exists(history, history_columns, label)] + _reconcile(
+        history,
+        checks.publication_sql(history.table_sql, publication_date),
+        [c for c in history_columns if c in file_columns],
+        expected,
+        label,
+    )
+
+
+def run_publications(target: PublishedTable, features: pd.DataFrame) -> list[CheckResult]:
+    """The publication of the feature file is recorded; its feature columns are compared with the previous one."""
+    label = checks.PUBLICATIONS_LABEL
+    columns = target.columns()
+    if not columns:
+        return [_exists(target, columns, label)]
+
+    publication_date = features[checks.PUBLICATION_DATE].iloc[0]
+    recorded = int(target.query(checks.publication_recorded_sql(target.table_sql, publication_date))[0][0])
+    previous = target.query(checks.previous_columns_sql(target.table_sql, publication_date))
+    return [
+        _exists(target, columns, label),
+        CheckResult(
+            f"{label}the publication of the import files is recorded",
+            Severity.ERROR,
+            0 if recorded == 1 else 1,
+            "" if recorded == 1 else f"{recorded} rows for {publication_date}",
+        ),
+        checks.compare_columns_with_previous([str(c) for c in features.columns], previous[0][0] if previous else None),
+    ]
 
 
 def report(results: list[CheckResult]) -> tuple[int, int]:
@@ -163,8 +246,22 @@ def print_sql(today: dt.date | None = None) -> int:
         if not token_columns:
             logger.error("%s not found", tokens.name)
             return 1
-        print(checks.token_rule_checks_sql(tokens.table_sql, features.table_sql, token_columns, tokens.dialect) + ";")
+        print(checks.token_rule_checks_sql(
+            tokens.table_sql, features.table_sql, token_columns, tokens.dialect, published.facilities.table_sql
+        ) + ";")
+        for table, label, key, not_null in _dimensions(published):
+            if dimension_columns := table.columns():
+                print(checks.dimension_rule_checks_sql(
+                    table.table_sql, dimension_columns, table.dialect, label, key, not_null
+                ) + ";")
         return 0
+
+
+def _dimensions(published: PublishedTables) -> list[tuple[PublishedTable, str, str, tuple[str, ...]]]:
+    return [
+        (published.facilities, checks.FACILITY_LABEL, "facility_id", checks.FACILITY_NOT_NULL_COLUMNS),
+        (published.locations, checks.LOCATION_LABEL, "location_id", checks.LOCATION_NOT_NULL_COLUMNS),
+    ]
 
 
 def main(
@@ -176,14 +273,30 @@ def main(
 
     with open_targets() as published:
         features, tokens = published.features, published.facility_tokens
+        facilities, locations = published.facilities, published.locations
 
         expected = read_import_file(source_file)
         logger.info("Verifying %s against %s (%s rows)", features.name, source_file, len(expected))
-        results = run(features, expected, today)
+        results = run(features, expected, today, locations.table_sql)
+        results += run_history(features, expected, "")
 
         expected_tokens = read_import_file(tokens_file)
         logger.info("Verifying %s against %s (%s rows)", tokens.name, tokens_file, len(expected_tokens))
-        results += run_tokens(tokens, expected_tokens, features.table_sql)
+        results += run_tokens(tokens, expected_tokens, features.table_sql, facilities.table_sql)
+        results += run_history(tokens, expected_tokens, checks.TOKEN_LABEL)
+
+        for (table, label, key, not_null), key_file, required in zip(
+            _dimensions(published),
+            (FACILITIES_KEY, LOCATIONS_KEY),
+            (checks.FACILITY_COLUMNS, checks.LOCATION_COLUMNS),
+            strict=True,
+        ):
+            expected_dimension = read_import_file(key_file)
+            logger.info("Verifying %s against %s (%s rows)", table.name, key_file, len(expected_dimension))
+            results += run_dimension(table, expected_dimension, label, key, required, not_null)
+            results += run_history(table, expected_dimension, label)
+
+        results += run_publications(published.publications, expected)
 
     errors, warnings = report(results)
     logger.info("Verification finished in %.1f s", time.monotonic() - started_at)

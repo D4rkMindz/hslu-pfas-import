@@ -1,26 +1,31 @@
 """`pfas_import transform`: turn the latest raw download into the feature files in the import bucket.
 
 - reads raw/last_download.parquet from the data lake, only the columns and rows (mainland France) it needs
-- extracts the features and the facility tokens and writes them to import/last_import.parquet and
-  import/last_facility_tokens.parquet
+- extracts the features, the facility tokens, the facilities and the locations, all with the
+  `publication_date` of this run, and writes them to import/last_import.parquet,
+  last_facility_tokens.parquet, last_facilities.parquet and last_locations.parquet
 
 Whether to transform at all is decided by `extract` (source changed) and the Kestra flow (or its `force`
 input), so a manual `pfas_import transform` always transforms.
 """
+import datetime as dt
 import logging
 import time
 from dataclasses import dataclass
 
 from pfas_import.domain.features import RAW_COLUMNS, filter_mainland_france, transform_all
-from pfas_import.repository.files import FACILITY_TOKENS_KEY, DatasetFiles
+from pfas_import.repository.files import FACILITIES_KEY, FACILITY_TOKENS_KEY, LOCATIONS_KEY, DatasetFiles
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class TransformResult:
+    publication_date: str
     rows: int
     token_rows: int
+    facility_rows: int
+    location_rows: int
 
 
 def run(
@@ -41,7 +46,8 @@ def run(
     logger.info("Starting feature transformation")
     transform_started_at = time.monotonic()
 
-    output = transform_all(raw_df)
+    publication_date = dt.datetime.now(dt.UTC).date()
+    output = transform_all(raw_df, publication_date)
     feature_df, tokens_df = output.features, output.facility_tokens
 
     logger.info(
@@ -57,6 +63,8 @@ def run(
 
     files.write_import(target_file, feature_df)
     files.write_import(tokens_file, tokens_df)
+    files.write_import(FACILITIES_KEY, output.facilities)
+    files.write_import(LOCATIONS_KEY, output.locations)
 
     logger.info(
         "========== process_dataset finished successfully: "
@@ -65,4 +73,10 @@ def run(
         time.monotonic() - started_at,
     )
 
-    return TransformResult(rows=len(feature_df), token_rows=len(tokens_df))
+    return TransformResult(
+        publication_date=publication_date.isoformat(),
+        rows=len(feature_df),
+        token_rows=len(tokens_df),
+        facility_rows=len(output.facilities),
+        location_rows=len(output.locations),
+    )

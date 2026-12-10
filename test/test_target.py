@@ -1,5 +1,6 @@
 """TARGET=local|cloud: required settings per target, the backends `repository/factory.py` picks, and the
 BigQuery ingestion state. No infrastructure: the cloud backends are only constructed, never called."""
+import datetime as dt
 from types import SimpleNamespace
 
 import pandas as pd
@@ -133,14 +134,31 @@ class TestBigQueryIngestionState:
     def test_empty_table_means_no_previous_ingestion(self):
         assert BigQueryIngestionState(FakeBigQuery()).previous_sha256() is None  # pyright: ignore[reportArgumentType]
 
-    def test_save_replaces_the_table_with_parameters(self):
+    def test_reads_the_hash_of_the_latest_publication(self):
+        store = FakeBigQuery(rows=[("abc",)])
+
+        BigQueryIngestionState(store).previous_sha256()  # pyright: ignore[reportArgumentType]
+
+        assert "ORDER BY publication_date DESC LIMIT 1" in store.queries[0][0]
+
+    def test_save_merges_the_publication_with_parameters(self):
+        """A second publication on the same day replaces the row; the table is created on the first."""
         store = FakeBigQuery()
 
-        BigQueryIngestionState(store).save("abc", "last_download.parquet")  # pyright: ignore[reportArgumentType]
+        BigQueryIngestionState(store).save(  # pyright: ignore[reportArgumentType]
+            dt.date(2026, 12, 1), "abc", "last_download.parquet", ["publication_date", "pfas_sum"]
+        )
 
         (sql, params), = store.queries
-        assert f"CREATE OR REPLACE TABLE `p.d.{STATE_TABLE}`" in sql
-        assert params == {"sha256": "abc", "source_key": "last_download.parquet"}
+        assert f"CREATE TABLE IF NOT EXISTS `p.d.{STATE_TABLE}`" in sql
+        assert f"MERGE `p.d.{STATE_TABLE}`" in sql
+        assert "ON publications.publication_date = publication.publication_date" in sql
+        assert params == {
+            "publication_date": "2026-12-01",
+            "sha256": "abc",
+            "source_key": "last_download.parquet",
+            "feature_columns": "publication_date,pfas_sum",
+        }
 
 
 class FakeClient:
@@ -160,7 +178,7 @@ class FakeClient:
         self.deleted.append(table_id)
 
     def load_table_from_dataframe(self, df, destination, job_config):
-        self.job_config = job_config
+        self.df, self.destination, self.job_config = df, destination, job_config
         return SimpleNamespace(result=lambda: None)
 
 
@@ -173,7 +191,7 @@ def existing_table(partition_field=None, cluster_by=None) -> bigquery.Table:
 
 
 class TestBigQueryLayout:
-    LAYOUT = Layout(partition_by_year="date", cluster_by=("matrix", "location_id"))
+    LAYOUT = Layout(partition_by="date", partition_unit="YEAR", cluster_by=("matrix", "location_id"))
     DF = pd.DataFrame({"date": pd.to_datetime(["2024-01-01"]), "matrix": ["Groundwater"], "location_id": [0]})
 
     def test_new_table_is_partitioned_by_year_and_clustered(self):
@@ -205,7 +223,48 @@ class TestBigQueryLayout:
     def test_no_layout_means_neither(self):
         client = FakeClient()
 
-        BigQueryStore(client, "p", "d").replace("pfas_ingestion_state", self.DF)  # pyright: ignore[reportArgumentType]
+        BigQueryStore(client, "p", "d").replace("pfas_publications", self.DF)  # pyright: ignore[reportArgumentType]
 
         assert client.job_config.time_partitioning is None  # pyright: ignore[reportOptionalMemberAccess]
         assert client.job_config.clustering_fields is None  # pyright: ignore[reportOptionalMemberAccess]
+
+
+class TestBigQueryHistory:
+    DAY = dt.date(2026, 12, 1)
+    LAYOUT = Layout(partition_by="publication_date", cluster_by=("location_id",))
+    DF = pd.DataFrame({"publication_date": [DAY], "location_id": [0], "new_sector_distance_min": [1.0]})
+
+    def replace(self, client: FakeClient) -> None:
+        BigQueryStore(client, "p", "d").replace_partition(  # pyright: ignore[reportArgumentType]
+            "pfas_features_history", self.DF, "publication_date", self.DAY, self.LAYOUT
+        )
+
+    def test_first_publication_creates_the_table_partitioned_by_day(self):
+        client = FakeClient()
+
+        self.replace(client)
+
+        partitioning = client.job_config.time_partitioning  # pyright: ignore[reportOptionalMemberAccess]
+        assert client.destination == "p.d.pfas_features_history"
+        assert (partitioning.type_, partitioning.field) == ("DAY", "publication_date")
+        assert client.job_config.clustering_fields == ["location_id"]  # pyright: ignore[reportOptionalMemberAccess]
+
+    def test_later_publication_replaces_its_partition_only(self):
+        """Older columns stay NULL in the new partition with their type; new columns are added."""
+        table = bigquery.Table("p.d.pfas_features_history", schema=[
+            bigquery.SchemaField("publication_date", "DATE"),
+            bigquery.SchemaField("location_id", "INTEGER"),
+            bigquery.SchemaField("former_sector_distance_min", "FLOAT"),
+        ])
+        client = FakeClient(table)
+
+        self.replace(client)
+
+        config = client.job_config
+        assert client.destination == "p.d.pfas_features_history$20261201"
+        assert config.write_disposition == "WRITE_TRUNCATE"  # pyright: ignore[reportOptionalMemberAccess]
+        assert config.schema_update_options == ["ALLOW_FIELD_ADDITION"]  # pyright: ignore[reportOptionalMemberAccess]
+        assert [(f.name, f.field_type) for f in config.schema] == [("former_sector_distance_min", "FLOAT")]  # pyright: ignore[reportOptionalMemberAccess]
+        assert client.df["former_sector_distance_min"].isna().all()
+        assert client.df["new_sector_distance_min"].tolist() == [1.0]
+        assert client.deleted == []

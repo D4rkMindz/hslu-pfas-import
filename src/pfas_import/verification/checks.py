@@ -5,13 +5,14 @@ The expectations are written down here on purpose instead of being imported from
 
 Two kinds of checks:
 - reconciliation: the published table holds exactly the content of the import file
-  (`reconciliation_sql` + the `compare_*` functions)
-- rules: the published values make sense (`rule_checks_sql`, also printed by `--print-sql`)
+  (`reconciliation_sql` + the `compare_*` functions), the current table and its history partition
+- rules: the published values make sense (`rule_checks_sql`, also printed by `--print-sql`), the keys
+  are unique and every reference finds its row (`key_checks_sql`, `reference_check`)
 """
 import datetime as dt
 import math
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -20,20 +21,38 @@ import pandas as pd
 
 from pfas_import.domain.sql_dialect import Dialect
 
+# Every row of every published table belongs to one publication.
+PUBLICATION_DATE = "publication_date"
+
 # Measurement columns of the feature table (contract with the data science project `pfas_trace`).
 BASE_COLUMNS: tuple[str, ...] = (
-    "date", "year", "lat", "lon", "name", "city", "pfas_sum", "matrix", "unit", "type", "sector", "location_id",
+    PUBLICATION_DATE, "date", "year", "lat", "lon", "name", "city", "pfas_sum", "matrix", "unit", "type", "sector",
+    "location_id",
 )
 # These may never be NULL. `city` and `sector` may, they are empty in the source.
 NOT_NULL_COLUMNS: tuple[str, ...] = (
-    "date", "year", "lat", "lon", "name", "pfas_sum", "matrix", "unit", "location_id",
+    PUBLICATION_DATE, "date", "year", "lat", "lon", "name", "pfas_sum", "matrix", "unit", "location_id",
 )
 
-# Facility tokens: the nearest facilities per measurement location, joined to the features on location_id.
+# Facility tokens: the nearest facilities per measurement location, joined to the features on location_id
+# and to the facilities on facility_id.
 TOKEN_COLUMNS: tuple[str, ...] = (
-    "location_id", "rank", "source_group", "category", "type", "distance_km", "bearing_sin", "bearing_cos",
+    PUBLICATION_DATE, "location_id", "rank", "source_group", "category", "type", "distance_km", "bearing_sin",
+    "bearing_cos", "facility_id",
 )
 TOKEN_NOT_NULL_COLUMNS: tuple[str, ...] = TOKEN_COLUMNS
+
+# The dimensions: one row per facility and per measurement location.
+FACILITY_LABEL = "facilities: "
+FACILITY_COLUMNS: tuple[str, ...] = (
+    PUBLICATION_DATE, "facility_id", "lat", "lon", "source_group", "category", "type", "sector", "name", "city",
+)
+FACILITY_NOT_NULL_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "facility_id", "lat", "lon", "source_group", "category")
+LOCATION_LABEL = "locations: "
+LOCATION_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "location_id", "lat", "lon")
+LOCATION_NOT_NULL_COLUMNS: tuple[str, ...] = LOCATION_COLUMNS
+HISTORY_LABEL = "history: "
+PUBLICATIONS_LABEL = "publications: "
 MAX_TOKEN_RANK = 32
 MAX_TOKEN_DISTANCE_KM = 100
 # Bearings are stored as float32, so sin/cos may exceed 1 by a rounding error.
@@ -155,6 +174,10 @@ def check_schema(columns: Sequence[str]) -> list[CheckResult]:
 # Reconciliation: published table == import file
 # ---------------------------------------------------------------------------------------------
 
+# Columns whose MIN and MAX are reconciled, and the name of their check.
+RANGE_CHECKS: dict[str, str] = {"date": "date range", PUBLICATION_DATE: PUBLICATION_DATE}
+
+
 @dataclass(frozen=True)
 class Aggregates:
     """What reconciliation compares; computed once from the file and once from the table."""
@@ -162,8 +185,7 @@ class Aggregates:
     rows: int
     non_null: dict[str, int]
     sums: dict[str, float]
-    date_min: Any = None
-    date_max: Any = None
+    ranges: dict[str, tuple[Any, Any]]
 
 
 def numeric_columns(df: pd.DataFrame) -> list[str]:
@@ -173,29 +195,40 @@ def numeric_columns(df: pd.DataFrame) -> list[str]:
     ]
 
 
+def _range_columns(columns: Sequence[str]) -> list[str]:
+    return [c for c in RANGE_CHECKS if c in columns]
+
+
 def file_aggregates(df: pd.DataFrame, columns: Sequence[str], numeric: Sequence[str]) -> Aggregates:
-    has_date = "date" in columns
-    dates = pd.to_datetime(df["date"]) if has_date else None
+    ranges = {}
+    for column in _range_columns(columns):
+        values = pd.to_datetime(df[column])
+        ranges[column] = (values.min(), values.max())
     return Aggregates(
         rows=len(df),
         non_null={c: int(df[c].notna().sum()) for c in columns},
         sums={c: float(df[c].astype("float64").sum()) for c in numeric},
-        date_min=dates.min() if has_date else None,
-        date_max=dates.max() if has_date else None,
+        ranges=ranges,
     )
 
 
 def reconciliation_sql(
     table: str, columns: Sequence[str], numeric: Sequence[str], dialect: Dialect
 ) -> str:
-    """One row: row count, non-NULL count per column, sum per numeric column, min/max date."""
+    """One row: row count, non-NULL count per column, sum per numeric column, min/max of the RANGE_CHECKS
+    columns. `table` may also be a subquery with an alias, e.g. one publication of a history table."""
     q = dialect.quote
     expressions = ["COUNT(*)"]
     expressions += [f"COUNT({q(c)})" for c in columns]
     expressions += [f"SUM(CAST({q(c)} AS {dialect.float_type}))" for c in numeric]
-    if "date" in columns:
-        expressions += [f"MIN({q('date')})", f"MAX({q('date')})"]
+    for column in _range_columns(columns):
+        expressions += [f"MIN({q(column)})", f"MAX({q(column)})"]
     return "SELECT\n    " + ",\n    ".join(expressions) + f"\nFROM {table}"
+
+
+def publication_sql(history_table: str, publication_date: dt.date) -> str:
+    """The rows of one publication in a history table, as a FROM item for `reconciliation_sql`."""
+    return f"(SELECT * FROM {history_table} WHERE {PUBLICATION_DATE} = DATE '{publication_date.isoformat()}') AS publication"
 
 
 def table_aggregates(row: Sequence[Any], columns: Sequence[str], numeric: Sequence[str]) -> Aggregates:
@@ -203,10 +236,8 @@ def table_aggregates(row: Sequence[Any], columns: Sequence[str], numeric: Sequen
     rows = int(values.pop(0))
     non_null = {c: int(values.pop(0)) for c in columns}
     sums = {c: float(v) if (v := values.pop(0)) is not None else 0.0 for c in numeric}
-    date_min = date_max = None
-    if "date" in columns:
-        date_min, date_max = values.pop(0), values.pop(0)
-    return Aggregates(rows, non_null, sums, date_min, date_max)
+    ranges = {c: (values.pop(0), values.pop(0)) for c in _range_columns(columns)}
+    return Aggregates(rows, non_null, sums, ranges)
 
 
 def _timestamp(value: Any) -> pd.Timestamp | None:
@@ -250,9 +281,6 @@ def compare(
         f"{c} {expected.sums[c]:.6g} != {actual.sums[c]:.6g}"
         for c in expected.sums if not _sums_equal(expected.sums[c], actual.sums.get(c, math.nan))
     ]
-    expected_dates = (_timestamp(expected.date_min), _timestamp(expected.date_max))
-    actual_dates = (_timestamp(actual.date_min), _timestamp(actual.date_max))
-
     return [
         CheckResult(
             f"{label}reconciliation: row count equals the import file",
@@ -278,14 +306,25 @@ def compare(
             len(sum_diff),
             _first(sum_diff),
         ),
-        CheckResult(
-            f"{label}reconciliation: date range equals the import file",
-            Severity.ERROR,
-            0 if expected_dates == actual_dates else 1,
-            "" if expected_dates == actual_dates
-            else f"file {expected_dates[0]}..{expected_dates[1]}, table {actual_dates[0]}..{actual_dates[1]}",
+        *(
+            _compare_range(
+                f"{label}reconciliation: {RANGE_CHECKS[column]} equals the import file",
+                file,
+                actual.ranges.get(column, (None, None)),
+            )
+            for column, file in expected.ranges.items()
         ),
     ]
+
+
+def _compare_range(check: str, expected: tuple[Any, Any], actual: tuple[Any, Any]) -> CheckResult:
+    file, table = tuple(map(_timestamp, expected)), tuple(map(_timestamp, actual))
+    return CheckResult(
+        check,
+        Severity.ERROR,
+        0 if file == table else 1,
+        "" if file == table else f"file {file[0]}..{file[1]}, table {table[0]}..{table[1]}",
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -448,8 +487,11 @@ def check_token_schema(columns: Sequence[str]) -> list[CheckResult]:
     ]
 
 
-def token_rule_checks_sql(table: str, features_table: str, columns: Sequence[str], dialect: Dialect) -> str:
-    """Rule checks of the facility token table; `features_table` is the published feature table.
+def token_rule_checks_sql(
+    table: str, features_table: str, columns: Sequence[str], dialect: Dialect, facilities_table: str | None = None
+) -> str:
+    """Rule checks of the facility token table; `features_table` and `facilities_table` are the published
+    feature and facility tables.
 
     Same result shape as `rule_checks_sql`. Checks only the columns that exist; the schema check
     reports the missing ones.
@@ -518,18 +560,115 @@ def token_rule_checks_sql(table: str, features_table: str, columns: Sequence[str
         )
 
     if "location_id" in present:
-        # A join instead of NOT IN (subquery): BigQuery rejects subqueries inside aggregate functions.
-        joined = (
-            f"(SELECT known.location_id AS known_id\n"
-            f"      FROM {table} AS tokens\n"
-            f"      LEFT JOIN (SELECT DISTINCT {q('location_id')} AS location_id FROM {features_table}) AS known\n"
-            f"        ON tokens.{q('location_id')} = known.location_id) AS token_locations"
-        )
-        add("every location_id exists in the feature table", _count("known_id IS NULL"), source=joined)
+        add("every location_id exists in the feature table", *_reference(table, "location_id", features_table, q))
+
+    if "facility_id" in present and facilities_table:
+        add("every facility_id exists in the facility table", *_reference(table, "facility_id", facilities_table, q))
 
     if not selects:
         return ""
     return _union(selects)
+
+
+def _reference(table: str, column: str, referenced_table: str, q: Callable[[str], str]) -> tuple[str, str]:
+    """(failures, source) of "every `column` of `table` exists in `referenced_table`"."""
+    # A join instead of NOT IN (subquery): BigQuery rejects subqueries inside aggregate functions.
+    joined = (
+        f"(SELECT known.{q(column)} AS known_id\n"
+        f"      FROM {table} AS referencing\n"
+        f"      LEFT JOIN (SELECT DISTINCT {q(column)} FROM {referenced_table}) AS known\n"
+        f"        ON referencing.{q(column)} = known.{q(column)}) AS references_{column}"
+    )
+    return _count("known_id IS NULL"), joined
+
+
+def check_columns(columns: Sequence[str], required: Sequence[str], label: str) -> list[CheckResult]:
+    missing = [c for c in required if c not in set(columns)]
+    return [
+        CheckResult(
+            f"{label}schema: all columns are present",
+            Severity.ERROR,
+            len(missing),
+            "missing: " + ", ".join(missing) if missing else "",
+        )
+    ]
+
+
+def dimension_rule_checks_sql(
+    table: str, columns: Sequence[str], dialect: Dialect, label: str, key: str, not_null: Sequence[str]
+) -> str:
+    """Rule checks of a dimension table (facilities, locations): no NULL in `not_null`, `key` is unique, the
+    coordinates are in mainland France. Same result shape as `rule_checks_sql`."""
+    q = dialect.quote
+    present = set(columns)
+    selects: list[tuple[str, Severity, str, str, str]] = []
+
+    def add(check: str, failures: str, source: str = table) -> None:
+        selects.append((f"{label}{check}", Severity.ERROR, failures, source, "''"))
+
+    if required := [c for c in not_null if c in present]:
+        add(f"no NULL in {', '.join(required)}", _count(" OR ".join(f"{q(c)} IS NULL" for c in required)))
+
+    if key in present:
+        duplicates = f"(SELECT COUNT(*) AS n FROM {table} GROUP BY {q(key)} HAVING COUNT(*) > 1) AS duplicate_keys"
+        add(f"{key} is unique", "COALESCE(SUM(n - 1), 0)", source=duplicates)
+
+    if {"lat", "lon"} <= present:
+        lat, lon = q("lat"), q("lon")
+        add(
+            "coordinates in mainland France",
+            _count(
+                f"{lat} < {MAINLAND_LAT[0]} OR {lat} > {MAINLAND_LAT[1]} "
+                f"OR {lon} < {MAINLAND_LON[0]} OR {lon} > {MAINLAND_LON[1]}"
+            ),
+        )
+
+    return _union(selects) if selects else ""
+
+
+def references_sql(table: str, column: str, referenced_table: str, dialect: Dialect, check: str) -> str:
+    """One rule check: every `column` of `table` exists in `referenced_table`."""
+    return _union([(check, Severity.ERROR, *_reference(table, column, referenced_table, dialect.quote), "''")])
+
+
+# ---------------------------------------------------------------------------------------------
+# The publication: history and pfas_publications
+# ---------------------------------------------------------------------------------------------
+
+def publication_recorded_sql(publications_table: str, publication_date: dt.date) -> str:
+    """The number of rows of `publication_date` in pfas_publications (1 expected)."""
+    return (
+        f"SELECT COUNT(*) FROM {publications_table} "
+        f"WHERE {PUBLICATION_DATE} = DATE '{publication_date.isoformat()}'"
+    )
+
+
+def previous_columns_sql(publications_table: str, publication_date: dt.date) -> str:
+    """The feature columns of the publication before `publication_date` (no row if there is none)."""
+    return (
+        f"SELECT feature_columns FROM {publications_table} "
+        f"WHERE {PUBLICATION_DATE} < DATE '{publication_date.isoformat()}' "
+        f"ORDER BY {PUBLICATION_DATE} DESC LIMIT 1"
+    )
+
+
+def compare_columns_with_previous(columns: Sequence[str], previous: str | None) -> CheckResult:
+    """A WARNING when the feature table has other columns than the previous publication: the tier-2 groups come
+    from the presumptive sectors of the source, so a new or vanished sector adds or removes four columns.
+    Expected now and then; `pfas_trace` reads the columns dynamically."""
+    check = f"{PUBLICATIONS_LABEL}feature columns equal the previous publication"
+    if previous is None:
+        return CheckResult(check, Severity.WARNING, 0, "no previous publication")
+    before = previous.split(",")
+    added = [c for c in columns if c not in before]
+    removed = [c for c in before if c not in columns]
+    detail = "; ".join(
+        part for part in (
+            f"added: {_first(added)}" if added else "",
+            f"removed: {_first(removed)}" if removed else "",
+        ) if part
+    )
+    return CheckResult(check, Severity.WARNING, len(added) + len(removed), detail)
 
 
 def rule_results(rows: Iterable[Sequence[Any]]) -> list[CheckResult]:

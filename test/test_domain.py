@@ -1,5 +1,6 @@
 """The pure domain layer: change detection, the France filter, SQL identifiers and the named errors."""
 import dataclasses
+import datetime as dt
 from collections.abc import Sequence
 from typing import Any
 
@@ -16,7 +17,7 @@ from pfas_import.domain.errors import (
 )
 from pfas_import.domain.features import RAW_COLUMNS, transform
 from pfas_import.domain.sql_dialect import BIGQUERY, POSTGRES
-from pfas_import.repository.features import FACILITY_TOKENS_TABLE, FeatureRepository
+from pfas_import.repository.features import FACILITIES_TABLE, FACILITY_TOKENS_TABLE, FeatureRepository
 from pfas_import.storage.base import NO_LAYOUT, FeatureStore, Layout
 
 
@@ -135,6 +136,7 @@ class RecordingStore(FeatureStore):
 
     def __init__(self):
         self.replaced: list[tuple[str, pd.DataFrame, Layout]] = []
+        self.partitions: list[tuple[str, str, dt.date, Layout]] = []
 
     def describe(self, table: str) -> str:
         return f"recording {table}"
@@ -151,31 +153,67 @@ class RecordingStore(FeatureStore):
     def replace(self, table: str, df: pd.DataFrame, layout: Layout = NO_LAYOUT) -> None:
         self.replaced.append((table, df, layout))
 
+    def replace_partition(self, table, df, column, value, layout=NO_LAYOUT) -> None:
+        self.partitions.append((table, column, value, layout))
 
-class TestFeatureRepositoryReplace:
+
+PUBLICATION = dt.date(2026, 12, 1)
+
+
+def published(**columns) -> pd.DataFrame:
+    df = pd.DataFrame(columns)
+    df.insert(0, "publication_date", [PUBLICATION] * len(df))
+    return df
+
+
+class TestFeatureRepositoryPublish:
     def test_refuses_an_empty_frame(self):
         store = RecordingStore()
 
         with pytest.raises(EmptyFeatureTable):
-            FeatureRepository(store).replace(pd.DataFrame({"pfas_sum": pd.Series([], dtype=float)}))
+            FeatureRepository(store).publish(published(pfas_sum=pd.Series([], dtype=float)))
 
-        assert store.replaced == []
+        assert (store.replaced, store.partitions) == ([], [])
 
-    def test_passes_a_frame_to_pfas_features(self):
+    def test_refuses_two_publications_in_one_frame(self):
         store = RecordingStore()
-        df = pd.DataFrame({"pfas_sum": [1.0, 2.0]})
+        df = published(pfas_sum=[1.0, 2.0])
+        df.loc[1, "publication_date"] = dt.date(2026, 11, 1)
 
-        FeatureRepository(store).replace(df)
+        with pytest.raises(ValueError, match="one publication_date"):
+            FeatureRepository(store).publish(df)
 
+        assert (store.replaced, store.partitions) == ([], [])
+
+    def test_adds_the_publication_to_the_history_then_replaces_pfas_features(self):
+        store = RecordingStore()
+        df = published(pfas_sum=[1.0, 2.0])
+
+        FeatureRepository(store).publish(df)
+
+        assert store.partitions == [(
+            "pfas_features_history", "publication_date", PUBLICATION,
+            Layout(partition_by="publication_date", cluster_by=("matrix", "location_id")),
+        )]
         assert len(store.replaced) == 1
         table, passed, layout = store.replaced[0]
         assert table == "pfas_features"
         assert passed is df
-        assert layout == Layout(partition_by_year="date", cluster_by=("matrix", "location_id"))
+        assert layout == Layout(partition_by="date", partition_unit="YEAR", cluster_by=("matrix", "location_id"))
 
     def test_tokens_are_clustered_by_location_only(self):
         store = RecordingStore()
 
-        FeatureRepository(store, FACILITY_TOKENS_TABLE).replace(pd.DataFrame({"location_id": [0]}))
+        FeatureRepository(store, FACILITY_TOKENS_TABLE).publish(published(location_id=[0]))
 
         assert store.replaced[0][2] == Layout(cluster_by=("location_id",))
+        assert store.partitions[0][3] == Layout(partition_by="publication_date", cluster_by=("location_id",))
+
+    def test_dimensions_have_no_layout_but_a_partitioned_history(self):
+        store = RecordingStore()
+
+        FeatureRepository(store, FACILITIES_TABLE).publish(published(facility_id=[0]))
+
+        assert store.replaced[0][0::2] == ("pfas_facilities", NO_LAYOUT)
+        assert store.partitions[0][0] == "pfas_facilities_history"
+        assert store.partitions[0][3] == Layout(partition_by="publication_date")
