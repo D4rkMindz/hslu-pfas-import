@@ -2,45 +2,81 @@ id: import
 namespace: pfas-trace
 description: >-
   The pipeline: extract, transform, load and verify, each a run of the flow `step` (which holds the task settings
-  and reads TARGET and the rest from the KV store of this namespace).
+  and reads TARGET and the rest from the KV store of this namespace). transform and load only run if extract found
+  a new source file, or with the input `force`.
+
+inputs:
+  - id: force
+    type: BOOL
+    defaults: false
+    description: Transform and load even if the source is unchanged, e.g. after a change of the transform code.
+
+# Two executions at once would write the same files and tables; a second one waits for the first.
+concurrency:
+  limit: 1
+  behavior: QUEUE
 
 triggers:
   - id: monthly_schedule
     type: io.kestra.plugin.core.trigger.Schedule
     cron: "@monthly"
+    # Kestra may be down on the 1st (it runs on a laptop): run once when it is back, not once per missed month.
+    # The source only serves its current snapshot, so every missed run would ingest the same data.
+    recoverMissedSchedules: LAST
 
 tasks:
+  # Retries (extract, transform, load): each attempt is a new execution of `step`. All three are safe to
+  # repeat: extract overwrites the download, transform its files, load replaces the tables as a whole.
   - id: extract
     type: io.kestra.plugin.core.flow.Subflow
-    # The namespace this flow runs in (atc syncs it into another one)
+    # The namespace this flow runs in (a self-hosted Kestra may sync it into another one)
     namespace: "{{ flow.namespace }}"
     flowId: step
     inputs:
       command: extract
     wait: true
     transmitFailed: true
+    retry:
+      type: exponential
+      interval: PT1M
+      maxInterval: PT10M
+      maxAttempts: 3
 
-  - id: transform
-    type: io.kestra.plugin.core.flow.Subflow
-    namespace: "{{ flow.namespace }}"
-    flowId: step
-    inputs:
-      command: transform
-    wait: true
-    transmitFailed: true
+  - id: if_source_changed
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.force or outputs.extract.outputs.result.changed }}"
+    then:
+      - id: transform
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: "{{ flow.namespace }}"
+        flowId: step
+        inputs:
+          command: transform
+        wait: true
+        transmitFailed: true
+        retry:
+          type: exponential
+          interval: PT1M
+          maxInterval: PT10M
+          maxAttempts: 3
 
-  - id: load
-    type: io.kestra.plugin.core.flow.Subflow
-    namespace: "{{ flow.namespace }}"
-    flowId: step
-    inputs:
-      command: load
-    wait: true
-    transmitFailed: true
+      - id: load
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: "{{ flow.namespace }}"
+        flowId: step
+        inputs:
+          command: load
+        wait: true
+        transmitFailed: true
+        retry:
+          type: exponential
+          interval: PT1M
+          maxInterval: PT10M
+          maxAttempts: 3
 
-  # Independent check of the published table: it equals the import file and holds plausible values.
+  # Independent check of the published tables: they equal the import files and hold plausible values.
   # Runs on every execution, also when the source is unchanged. Fails the execution if an error
-  # check fails; the published data stays for investigation.
+  # check fails; the published data stays for investigation. No retry: a failed check fails again.
   - id: verify
     type: io.kestra.plugin.core.flow.Subflow
     namespace: "{{ flow.namespace }}"
