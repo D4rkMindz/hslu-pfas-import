@@ -685,9 +685,9 @@ The dry run of "since 2024, drinking water, average per location" from
 ![BigQuery dry run](docs/evidence/bigquery-dry-run.png)
 
 `extract --no-download` ([reprocessing an old snapshot](#orchestration)), the step that `import` runs with
-`download = false`, here started on its own with the flow `step` (the server's `import` gets the input `download` with
-the merge to `main`): `extract` hashes the raw file in the bucket instead of downloading the source and compares it
-with the last publication in `pfas_publications`. It was the published one, so `transform` and `load` would be skipped.
+`download = false`, here started directly as the flow `step`: `extract` hashes the raw file in the bucket instead of
+downloading the source and compares it with the last publication in `pfas_publications`. It was the published one, so
+`transform` and `load` would be skipped.
 
 ![extract without download](docs/evidence/kestra-backfill-no-download.png)
 
