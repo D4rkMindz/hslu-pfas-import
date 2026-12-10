@@ -22,12 +22,13 @@ from pfas_import.verification import checks, verify
 from pfas_import.verification.checks import CheckResult, Severity
 
 PREFIXES = ("producer", "user", "presumptive", "chemical_industry")
-# Nearest source distance and the counts in the 0-5, 5-25 and 25-50 km bands, consistent per row.
+# Nearest source distance, the counts in the 0-1, 1-2, 2-5, 5-25 and 25-50 km bands and the density
+# (sources within 10 km), consistent per row.
 FEATURES = (
-    (2.0, (1, 0, 0)),
-    (10.0, (0, 2, 0)),
-    (40.0, (0, 0, 3)),
-    (80.0, (0, 0, 0)),
+    (2.0, (0, 1, 0, 0, 0), 0.368),
+    (10.0, (0, 0, 0, 2, 0), 0.0135),
+    (40.0, (0, 0, 0, 0, 3), 0.0),
+    (80.0, (0, 0, 0, 0, 0), 0.0),
 )
 
 
@@ -86,9 +87,10 @@ def valid_features() -> pd.DataFrame:
     df.insert(1, "year", df["date"].dt.year.astype(np.int64))
     df.insert(0, "publication_date", [PUBLICATION] * len(df))
     for prefix in PREFIXES:
-        df[f"{prefix}_distance_min"] = np.array([d for d, _ in FEATURES], dtype=np.float32)
+        df[f"{prefix}_distance_min"] = np.array([d for d, _, _ in FEATURES], dtype=np.float32)
         for band, column in enumerate(checks.band_columns(prefix)):
-            df[column] = np.array([c[band] for _, c in FEATURES], dtype=np.float32)
+            df[column] = np.array([c[band] for _, c, _ in FEATURES], dtype=np.float32)
+        df[f"{prefix}_{checks.DENSITY_SUFFIX}"] = np.array([density for _, _, density in FEATURES], dtype=np.float32)
     return df
 
 
@@ -277,7 +279,7 @@ class TestSchema:
 
         result = only_failure(results_for(df))
 
-        assert result.check == "schema: every tier-2 prefix has a distance and three band columns"
+        assert result.check == "schema: every tier-2 prefix has all its feature columns"
         assert "chemical_industry" in result.detail
 
     @pytest.mark.parametrize("column", ["year", "location_id"])
@@ -371,7 +373,7 @@ class TestRules:
 
     def test_source_within_band_but_distance_says_no(self):
         def change(df):
-            df.loc[3, "presumptive_count_0_5km"] = 1  # nearest source is 80 km away
+            df.loc[3, "presumptive_count_0_1km"] = 1  # nearest source is 80 km away
 
         result = only_failure(results_for(mutated(change)))
 
@@ -387,9 +389,25 @@ class TestRules:
 
     def test_distance_on_band_border_is_tolerated(self):
         def change(df):
-            df.loc[0, "producer_distance_min"] = np.float32(5.0)  # counted in 0-5 km
+            df.loc[0, "producer_distance_min"] = np.float32(1.0)  # counted in 1-2 km
 
         assert failed(results_for(mutated(change))) == set()
+
+    def test_density_without_a_source_within_10_km(self):
+        def change(df):
+            df.loc[2, "user_density_2km"] = 0.5  # nearest source is 40 km away
+
+        result = only_failure(results_for(mutated(change)))
+
+        assert result.check == "user: density >= 0 and agrees with the nearest distance"
+
+    def test_no_density_although_a_source_is_within_10_km(self):
+        def change(df):
+            df.loc[0, "user_density_2km"] = 0.0  # nearest source is 2 km away
+
+        result = only_failure(results_for(mutated(change)))
+
+        assert result.check == "user: density >= 0 and agrees with the nearest distance"
 
 
 class TestWarnings:
@@ -976,7 +994,7 @@ class TestPublications:
 
         assert result.check == checks.PUBLICATIONS_LABEL + "feature columns equal the previous publication"
         assert result.severity is Severity.WARNING
-        assert result.failures == 5
+        assert result.failures == 1 + len(checks.feature_columns("chemical_industry"))
         assert result.detail.startswith("added: new_sector_distance_min; removed: chemical_industry_distance_min")
 
     def test_not_recorded_is_an_error(self):

@@ -83,3 +83,9 @@ tf-destroy:
 	@$(TERRAFORM) state rm google_storage_bucket.tfstate >/dev/null 2>&1 || true
 	@$(TERRAFORM) destroy
 	@scripts/setup.sh forget-keys
+
+# Prints (does not run) the key commands for the UI reader and predictor, so no secret passes through Terraform.
+.PHONY: sa-keys
+sa-keys:
+	@echo "gcloud iam service-accounts keys create secrets/ui-reader.json --iam-account=$$($(TERRAFORM) output -raw ui_reader_email)"
+	@echo "gcloud iam service-accounts keys create secrets/predictor.json --iam-account=$$($(TERRAFORM) output -raw predictor_email)"

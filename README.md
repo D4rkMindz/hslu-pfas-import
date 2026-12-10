@@ -218,6 +218,10 @@ make tf-apply
 The tables belong to the pipeline, not to Terraform: `load` creates them with their partitioning and clustering
 ([Partitioning and clustering](#partitioning-and-clustering)).
 
+Terraform also creates the datasets `pfas_trace` and `pfas_trace_dev` and the service accounts `pfas-ui-reader` (reads
+`pfas_import` and `pfas_trace`) and `pfas-predictor` (reads `pfas_import`, writes both trace datasets). Terraform does
+not create their keys: `make sa-keys` prints the `gcloud iam service-accounts keys create` commands to run.
+
 `make tf-destroy` deletes the buckets with their files, the dataset with its tables and the service account with its
 keys. It asks twice: for the project id, then Terraform's own `yes`. The project and the state bucket stay; to delete
 the project, too: `gcloud projects delete <GCP_PROJECT_ID>`.
@@ -311,8 +315,8 @@ the use case needs it:
 | 1 | Read 13 of 21 columns, in batches of 100,000 rows, keeping only mainland France | the free-text columns took ~3 GB RAM and got the task killed; the model doesn't use them. Peak memory is now about 1.5 GB |
 | 2 | Mainland France with Corsica: `country = 'France'` and lat 41.3..51.1, lon -5.2..9.6 | 83 % of all measurements are in France, and `pfas_trace` models France. In the overseas departments the nearest source would be in mainland France, thousands of km away, which says nothing |
 | 3 | Drop measurements without `lat`, `lon` or a `date` that parses | no distance without a place; no time analysis without a date. One broken date must not stop the monthly run |
-| 4 | Tier 1: for each source category (`producer`, `user`, `presumptive`) the distance to the nearest source in km and the number of sources at 0–5, 5–25 and 25–50 km | the model's hypothesis: contamination falls with the distance to a source and rises with the number of sources nearby. The bands are disjoint, so the counts don't repeat each other |
-| 5 | Tier 2: the same four features per presumptive sector (falls back to `type` without a sector), 17 groups today | sectors differ in how much PFAS they use (e.g. airports with firefighting foam vs. other industry); the model can weigh them separately |
+| 4 | Tier 1: for each source category (`producer`, `user`, `presumptive`) the distance to the nearest source in km and the number of sources at 0–1, 1–2, 2–5, 5–25 and 25–50 km, and the density Σ exp(−d / 2 km) over the sources within 10 km | the model's hypothesis: contamination falls with the distance to a source and rises with the number of sources nearby. The bands are disjoint, so the counts don't repeat each other; the fine bands and the density tell a cluster next to a measurement from one a few km away |
+| 5 | Tier 2: the same seven features per presumptive sector (falls back to `type` without a sector), 17 groups today | sectors differ in how much PFAS they use (e.g. airports with firefighting foam vs. other industry); the model can weigh them separately |
 | 6 | Haversine distances with a BallTree (scikit-learn)                       | coordinates are on a sphere; the tree finds the neighbours in O(n log m) instead of comparing 730,636 measurements with ~1,500 sources pair by pair                |
 | 7 | Column names from the sector names: lowercase, `_`, at most 49 characters | valid identifiers in BigQuery and PostgreSQL (PostgreSQL cuts names at 63 characters); a collision or an empty name fails the transform |
 | 8 | `location_id`: dense rank of the unique (`lat`, `lon`)                    | the join key to the facility tokens; about 39,000 locations for 730,636 measurements                                                   |
@@ -514,7 +518,7 @@ date. They stay in the table, `pfas_sum = 0` (no PFAS detected) included.
 |----------------------------------------------------------|----------|--------------------------------------------------------------------------------------------------|
 | published table exists                                   | error    | `pfas_features` is missing in the target                                                         |
 | schema: base and tier-1 feature columns are present      | error    | one of `date, year, lat, lon, name, city, pfas_sum, matrix, unit, type, sector, location_id` or a `producer_*`, `user_*`, `presumptive_*` column is missing (contract with the data science project) |
-| schema: every tier-2 prefix has a distance and three band columns | error | a presumptive sector lacks `_distance_min` or one of `_count_0_5km`, `_count_5_25km`, `_count_25_50km` |
+| schema: every tier-2 prefix has all its feature columns | error | a presumptive sector lacks `_distance_min`, one of `_count_0_1km`, `_count_1_2km`, `_count_2_5km`, `_count_5_25km`, `_count_25_50km`, or `_density_2km` |
 | reconciliation: row count equals the import file         | error    | rows were lost or added                                                                          |
 | reconciliation: column names equal the import file       | error    | a column is missing or renamed (e.g. PostgreSQL cuts names longer than 63 characters)            |
 | reconciliation: non-NULL count per column equals the import file | error | values were lost to NULL                                                                  |
@@ -529,6 +533,7 @@ date. They stay in the table, `pfas_sum = 0` (no PFAS detected) included.
 | `<prefix>`: distance within 0..20,038 km                 | error    | a nearest-source distance is negative or longer than half the Earth's circumference              |
 | `<prefix>`: band counts are whole numbers >= 0           | error    | a source count is NULL, negative or fractional                                                   |
 | `<prefix>`: nearest distance agrees with the band counts | error    | e.g. the nearest source is 2 km away but no source is counted within 5 km (1 m tolerance)        |
+| `<prefix>`: density >= 0 and agrees with the nearest distance | error | the density is NULL or negative, or it is 0 although the nearest source is within 10 km (or above 0 although none is) |
 | unit is a known value                                    | warning  | `unit` is not one of `ng/l`, `ng/kg dw`, `ng/kg fw`, `ng/kg`                                     |
 | matrix is a known value                                  | warning  | `matrix` is not one of the 10 known matrices                                                     |
 | rows are unique without pfas_sum (the label)             | warning  | rows are equal in every column except `pfas_sum`; the detail counts the groups with different `pfas_sum` |

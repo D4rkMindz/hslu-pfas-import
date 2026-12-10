@@ -47,7 +47,8 @@ FACILITY_LABEL = "facilities: "
 FACILITY_COLUMNS: tuple[str, ...] = (
     PUBLICATION_DATE, "facility_id", "lat", "lon", "source_group", "category", "type", "sector", "name", "city",
 )
-FACILITY_NOT_NULL_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "facility_id", "lat", "lon", "source_group", "category")
+# `source_group` may be NULL: a presumptive facility without sector and type still counts in `presumptive_*`.
+FACILITY_NOT_NULL_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "facility_id", "lat", "lon", "category")
 LOCATION_LABEL = "locations: "
 LOCATION_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "location_id", "lat", "lon")
 LOCATION_NOT_NULL_COLUMNS: tuple[str, ...] = LOCATION_COLUMNS
@@ -62,7 +63,10 @@ TOKEN_LABEL = "facility tokens: "
 # Tier-1 source categories. Tier-2 prefixes (presumptive sectors) depend on the data.
 TIER1_PREFIXES: tuple[str, ...] = ("producer", "user", "presumptive")
 DISTANCE_SUFFIX = "distance_min"
-BANDS_KM: tuple[tuple[int, int], ...] = ((0, 5), (5, 25), (25, 50))
+BANDS_KM: tuple[tuple[int, int], ...] = ((0, 1), (1, 2), (2, 5), (5, 25), (25, 50))
+# Sum of exp(-d / 2 km) over the sources within DENSITY_RADIUS_KM (`domain/features.py`).
+DENSITY_SUFFIX = "density_2km"
+DENSITY_RADIUS_KM = 10
 
 # Mainland France including Corsica; overseas departments are not part of the dataset.
 MAINLAND_LAT: tuple[float, float] = (41.3, 51.1)
@@ -113,11 +117,11 @@ def band_columns(prefix: str) -> list[str]:
 
 
 def feature_columns(prefix: str) -> list[str]:
-    return [f"{prefix}_{DISTANCE_SUFFIX}", *band_columns(prefix)]
+    return [f"{prefix}_{DISTANCE_SUFFIX}", *band_columns(prefix), f"{prefix}_{DENSITY_SUFFIX}"]
 
 
 _FEATURE_PATTERN = re.compile(
-    rf"^(?P<prefix>.+)_(?:{DISTANCE_SUFFIX}|"
+    rf"^(?P<prefix>.+)_(?:{DISTANCE_SUFFIX}|{DENSITY_SUFFIX}|"
     + "|".join(f"count_{lower}_{upper}km" for lower, upper in BANDS_KM)
     + r")$"
 )
@@ -133,7 +137,7 @@ def feature_prefixes(columns: Iterable[str]) -> list[str]:
 
 
 def complete_prefixes(columns: Sequence[str]) -> list[str]:
-    """Prefixes with all four feature columns - only these get the value rules."""
+    """Prefixes with all their feature columns - only these get the value rules."""
     present = set(columns)
     return [p for p in feature_prefixes(columns) if set(feature_columns(p)) <= present]
 
@@ -162,7 +166,7 @@ def check_schema(columns: Sequence[str]) -> list[CheckResult]:
             "missing: " + ", ".join(missing_required) if missing_required else "",
         ),
         CheckResult(
-            "schema: every tier-2 prefix has a distance and three band columns",
+            "schema: every tier-2 prefix has all its feature columns",
             Severity.ERROR,
             len(incomplete),
             "; ".join(f"{p} lacks {', '.join(m)}" for p, m in incomplete.items()),
@@ -427,6 +431,17 @@ def rule_checks_sql(table: str, columns: Sequence[str], dialect: Dialect, today:
             Severity.ERROR,
             _count("\n          OR ".join(mismatches)),
         )
+        # A source within DENSITY_RADIUS_KM <=> a density above 0.
+        density = q(f"{prefix}_{DENSITY_SUFFIX}")
+        add(
+            f"{prefix}: density >= 0 and agrees with the nearest distance",
+            Severity.ERROR,
+            _count(
+                f"{density} IS NULL OR {density} < 0"
+                f" OR ({distance} <= {DENSITY_RADIUS_KM - BAND_TOLERANCE_KM} AND {density} <= 0)"
+                f" OR (({distance} IS NULL OR {distance} > {DENSITY_RADIUS_KM + BAND_TOLERANCE_KM}) AND {density} > 0)"
+            ),
+        )
 
     for column, known in (("unit", KNOWN_UNITS), ("matrix", KNOWN_MATRICES)):
         if column in present:
@@ -654,7 +669,7 @@ def previous_columns_sql(publications_table: str, publication_date: dt.date) -> 
 
 def compare_columns_with_previous(columns: Sequence[str], previous: str | None) -> CheckResult:
     """A WARNING when the feature table has other columns than the previous publication: the tier-2 groups come
-    from the presumptive sectors of the source, so a new or vanished sector adds or removes four columns.
+    from the presumptive sectors of the source, so a new or vanished sector adds or removes seven columns.
     Expected now and then; `pfas_trace` reads the columns dynamically."""
     check = f"{PUBLICATIONS_LABEL}feature columns equal the previous publication"
     if previous is None:
