@@ -27,6 +27,18 @@ class FakeSource:
         yield DownloadStream(status_code=200, content_length=len(self.payload), chunks=iter([self.payload]))
 
 
+class BrokenSource(FakeSource):
+    """Sends the first chunk, then the connection breaks."""
+
+    def chunks(self):
+        yield b"first chunk of the next month"
+        raise ConnectionError("stream broke")
+
+    @contextmanager
+    def open(self):
+        yield DownloadStream(status_code=200, content_length=None, chunks=self.chunks())
+
+
 class FakeState:
     def __init__(self, previous: str | None = None):
         self.previous = previous
@@ -72,7 +84,30 @@ def test_unchanged_download_stays_in_the_raw_bucket(files):
     result = extract.run(FakeSource(), files, state, RAW_SOURCE_KEY)
 
     assert not result.changed
-    assert files.raw_exists(RAW_SOURCE_KEY)
+    assert files.raw_sha256(RAW_SOURCE_KEY) == result.sha256
+
+
+def test_broken_download_keeps_the_previous_raw_file(files):
+    extract.run(FakeSource(), files, FakeState(), RAW_SOURCE_KEY)
+
+    with pytest.raises(ConnectionError):
+        extract.run(BrokenSource(), files, FakeState(), RAW_SOURCE_KEY)
+
+    assert files.raw_sha256(RAW_SOURCE_KEY) == hashlib.sha256(PAYLOAD).hexdigest()
+
+
+def test_no_download_compares_the_raw_file_in_the_bucket(files):
+    """The backfill: an older version restored in the raw bucket is processed instead of the source."""
+    with files.open_raw_for_writing(RAW_SOURCE_KEY) as raw:
+        raw.write(b"restored older snapshot")
+    published = FakeState(previous=hashlib.sha256(PAYLOAD).hexdigest())
+
+    result = extract.run(BrokenSource(), files, published, RAW_SOURCE_KEY, download=False)
+
+    assert result == extract.DownloadResult(
+        changed=True, sha256=hashlib.sha256(b"restored older snapshot").hexdigest(), size_bytes=23
+    )
+    assert not extract.run(BrokenSource(), files, FakeState(result.sha256), RAW_SOURCE_KEY, download=False).changed
 
 
 def test_load_saves_the_raw_hash_that_extract_compares(files):

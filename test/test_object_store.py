@@ -79,16 +79,25 @@ class TestObjectStore:
 
         assert store.sha256("import", "features.parquet") == hashlib.sha256(on_disk).hexdigest()
 
-    def test_exists_and_remove(self, store):
+    def test_open_for_writing_replaces_the_object_when_the_block_completes(self, store, tmp_path):
         store.ensure_bucket("raw")
-        assert store.exists("raw", "file.bin") is False
+        (tmp_path / "raw" / "file.bin").write_bytes(b"old")
 
-        with store.open("raw", "file.bin", "wb") as destination:
-            destination.write(b"data")
-        assert store.exists("raw", "file.bin") is True
+        with store.open_for_writing("raw", "file.bin") as destination:
+            destination.write(b"new")
 
-        store.remove("raw", "file.bin")
-        assert store.exists("raw", "file.bin") is False
+        assert (tmp_path / "raw" / "file.bin").read_bytes() == b"new"
+        assert store.size("raw", "file.bin") == 3
+
+    def test_open_for_writing_keeps_the_previous_object_on_an_error(self, store, tmp_path):
+        store.ensure_bucket("raw")
+        (tmp_path / "raw" / "file.bin").write_bytes(b"old")
+
+        with pytest.raises(ConnectionError), store.open_for_writing("raw", "file.bin") as destination:
+            destination.write(b"partial")
+            raise ConnectionError("stream broke")
+
+        assert (tmp_path / "raw" / "file.bin").read_bytes() == b"old"
 
     def test_path_joins_root_bucket_and_key(self, store, tmp_path):
         assert store.path("raw", "file.parquet") == f"{tmp_path}/raw/file.parquet"
@@ -120,10 +129,5 @@ class TestDatasetFiles:
 
         assert (tmp_path / "raw" / "last_download.parquet").read_bytes() == payload
         assert not (tmp_path / "import" / "last_download.parquet").exists()
-        assert files.raw_exists("last_download.parquet") is True
         assert files.raw_sha256("last_download.parquet") == hashlib.sha256(payload).hexdigest()
-
-        files.remove_raw("last_download.parquet")
-
-        assert files.raw_exists("last_download.parquet") is False
-        assert not (tmp_path / "raw" / "last_download.parquet").exists()
+        assert files.raw_size("last_download.parquet") == len(payload)

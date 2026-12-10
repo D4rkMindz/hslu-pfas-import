@@ -272,7 +272,8 @@ Kestra UI under Namespaces > `pfas-trace` > KV Store.
 
 `pfas_import extract` streams `full.parquet` over HTTPS into `raw/last_download.parquet` in 8 MiB chunks and
 computes its SHA-256 on the way. Nothing is written to the local disk, so the production path depends on no local
-storage. It then compares the hash with `pfas_ingestion_state.source_sha256`, the hash of the raw file that `load`
+storage. The file is replaced only once the download is complete: it is a multipart upload that is aborted on an
+error, so a broken download leaves the previous file as it was. It then compares the hash with `pfas_ingestion_state.source_sha256`, the hash of the raw file that `load`
 published last.
 
 **Full, not incremental.** The source only offers its complete current snapshot: no change API, no `updated_at`, no
@@ -289,8 +290,8 @@ frequent run would download the same file and stop after `extract`.
 
 | Failure                                    | What happens                                                                                                  |
 |--------------------------------------------|---------------------------------------------------------------------------------------------------------------|
-| Source unreachable, HTTP error, broken stream | the partial download is deleted; Kestra retries (3 attempts, exponential backoff); then the run fails red. Published tables stay unchanged. |
-| `transform` fails                          | the import files are only written at the end, so the previous ones stay; retried like extract                |
+| Source unreachable, HTTP error, broken stream | the partial upload is discarded, the previous raw file stays; Kestra retries (3 attempts, exponential backoff); then the run fails red. Published tables stay unchanged. |
+| `transform` fails                          | the import files are only written at the end, and like the raw file only replaced once written completely, so the previous ones stay; retried like extract |
 | `load` fails                               | each table load is atomic (`WRITE_TRUNCATE`; PostgreSQL: one transaction for all three tables); the state is saved last, so the next run publishes again. See [Known limitations](#known-limitations) for BigQuery. |
 | `verify` finds an error                    | the run fails red; nothing is rolled back, the data stays for investigation                                  |
 
@@ -390,13 +391,17 @@ extract ──► If: changed or force ──► transform ──► load ──
 | Backfills     | Kestra can backfill the schedule, but the source only serves its current snapshot: a backfill for an old month would load today's data. Old snapshots are kept as versions of the raw file instead, see below |
 | Outputs       | every step's result (`changed`, `sha256`, `rows`, `checks`, ...) is an output of its task in `import`                           |
 
-**Reprocessing an old snapshot** (the backfill for this source): restore an older version of the raw file, then run
-the flow with `force = true`:
+**Reprocessing an old snapshot** (the backfill for this source, `TARGET=cloud`): restore an older version of the raw
+file, then "Execute" the flow `import` with `download = false`:
 
 ```bash
 gcloud storage ls --all-versions gs://<GCP_PROJECT_ID>-raw/last_download.parquet   # lists name#generation
 gcloud storage cp "gs://<GCP_PROJECT_ID>-raw/last_download.parquet#<generation>" gs://<GCP_PROJECT_ID>-raw/last_download.parquet
 ```
+
+With `download = false`, `extract` hashes the restored file instead of downloading the source
+(`pfas_import extract --no-download`). It differs from the published one, so `transform` and `load` publish it and
+`verify` checks it. The next scheduled run downloads the current snapshot again and publishes it in turn.
 
 ## Running steps manually
 
@@ -559,7 +564,7 @@ location_id` for `pfas_features`, and one partition per year from 2010 to 2026.
 - **`location_id` is not stable across publications**: it is a rank of the coordinates of the current snapshot. Join
   the two tables of the same publication only.
 - **No history in the warehouse.** The tables hold the current snapshot only; earlier snapshots exist as versions of
-  the files in the buckets (12 months).
+  the files in the buckets (the last 12 versions: a year of monthly runs, fewer if the flow is also run by hand).
 - **A new transform version needs `force`.** Change detection looks at the source file only; after a code change,
   run the flow with `force = true`.
 - **Production depends on one server.** Kestra runs on the server atc.darker.dev, not in GCP: if it is down on the

@@ -35,6 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
     extract_parser.add_argument("-r", "--target-file", type=str, required=False,
                                 help="Target file in S3_RAW_BUCKET, default: last_download.parquet",
                                 default=RAW_SOURCE_KEY)
+    extract_parser.add_argument("--no-download", dest="download", action="store_false",
+                                help="Don't download: hash the target file already in S3_RAW_BUCKET (e.g. an older "
+                                     "version restored for a backfill) and compare it with the ingestion state.")
 
     transform_parser = subcommands.add_parser(
         "transform",
@@ -99,7 +102,8 @@ def main() -> None:
         case "extract":
             with factory.ingestion_state() as state:
                 result = extract.run(
-                    factory.pfas_hub(args.source), factory.dataset_files(), state, args.target_file
+                    factory.pfas_hub(args.source), factory.dataset_files(), state, args.target_file,
+                    download=args.download,
                 )
             emit(args.command, result, args.output)
         case "transform":

@@ -51,6 +51,10 @@ class TestBuildParser:
         assert args.output == "kestra"
         assert args.command == "extract"
 
+    @pytest.mark.parametrize("argv, download", [(["extract"], True), (["extract", "--no-download"], False)])
+    def test_extract_downloads_unless_no_download(self, argv, download):
+        assert cli.build_parser().parse_args(argv).download is download
+
     @pytest.mark.parametrize("command", ["extract", "transform", "load", "verify"])
     def test_output_defaults_to_text(self, command):
         assert cli.build_parser().parse_args([command]).output == "text"

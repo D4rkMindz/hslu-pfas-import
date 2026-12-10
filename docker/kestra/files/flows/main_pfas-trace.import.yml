@@ -3,13 +3,20 @@ namespace: pfas-trace
 description: >-
   The pipeline: extract, transform, load and verify, each a run of the flow `step` (which holds the task settings
   and reads TARGET and the rest from the KV store of this namespace). transform and load only run if extract found
-  a new source file, or with the input `force`.
+  a new source file, or with the input `force`. With `download` = false, extract uses the raw file in the bucket
+  instead of the source, e.g. an older version restored for a backfill.
 
 inputs:
   - id: force
     type: BOOL
     defaults: false
     description: Transform and load even if the source is unchanged, e.g. after a change of the transform code.
+  - id: download
+    type: BOOL
+    defaults: true
+    description: >-
+      false: don't download; extract hashes the raw file already in the bucket, e.g. an older version restored for a
+      backfill (README, Orchestration), and transform and load run if it differs from the published one.
 
 # Two executions at once would write the same files and tables; a second one waits for the first.
 concurrency:
@@ -33,7 +40,7 @@ tasks:
     namespace: "{{ flow.namespace }}"
     flowId: step
     inputs:
-      command: extract
+      command: "{{ inputs.download ? 'extract' : 'extract --no-download' }}"
     wait: true
     transmitFailed: true
     retry:

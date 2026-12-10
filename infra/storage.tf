@@ -12,8 +12,9 @@ resource "google_storage_bucket" "data" {
   force_destroy = true
 
   # The source only serves its current snapshot and the pipeline overwrites one key per file, so the old
-  # versions are the history: of the raw data (raw) and of what was published (import). Keeps the last 12
-  # older versions of each file, a year of monthly runs.
+  # versions are the history: of the raw data (raw) and of what was published (import). An older version is
+  # deleted once 12 newer ones exist, so 12 versions of each file are kept (the live one and 11 older ones): a
+  # year of monthly runs.
   versioning {
     enabled = true
   }

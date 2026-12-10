@@ -6,7 +6,8 @@ Both backends are fsspec filesystems with the same API, so one class covers both
 import hashlib
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import IO, Any
 
 import pandas as pd
@@ -44,11 +45,15 @@ class ObjectStore:
     def open(self, bucket: str, key: str, mode: str = "rb") -> IO[Any]:
         return self.fs.open(self.path(bucket, key), mode)
 
-    def exists(self, bucket: str, key: str) -> bool:
-        return self.fs.exists(self.path(bucket, key))
+    @contextmanager
+    def open_for_writing(self, bucket: str, key: str) -> Iterator[IO[Any]]:
+        """Replace the object only if the block completes. On an error the upload is discarded (S3: the multipart
+        upload is aborted, a local folder: the temporary file is removed) and the previous object stays."""
+        with self.fs.transaction, self.fs.open(self.path(bucket, key), "wb") as destination:
+            yield destination
 
-    def remove(self, bucket: str, key: str) -> None:
-        self.fs.rm(self.path(bucket, key))
+    def size(self, bucket: str, key: str) -> int:
+        return self.fs.size(self.path(bucket, key))
 
     def sha256(self, bucket: str, key: str) -> str:
         """Calculate SHA-256 without loading the complete object into memory."""
@@ -118,5 +123,5 @@ class ObjectStore:
 
     def write_parquet(self, bucket: str, key: str, df: pd.DataFrame) -> None:
         logger.info("Writing Parquet to %s", self.url(bucket, key))
-        with self.open(bucket, key, "wb") as destination:
+        with self.open_for_writing(bucket, key) as destination:
             df.to_parquet(destination, engine="pyarrow", index=False)
