@@ -1,7 +1,7 @@
 # Feature extraction for hslu-datascience-project
 
 Since 2026-11-20 this pipeline is the only feature extractor. The data science project
-(`hslu-datascience-project`, package `pfas_trace`) has no transform of its own any more:
+(`D4rkMindz/pfas-trace`, package `pfas_trace`) has no transform of its own any more:
 
 - `FEATURE_STORAGE=bigquery`: it reads the published tables `pfas_import.pfas_features` and
   `pfas_import.pfas_facility_tokens`.
@@ -23,7 +23,7 @@ One row per measurement in mainland France (incl. Corsica).
 | `year` | integer | year of the measurement, taken from the source column `year` (equals the year of `date`) |
 | `location_id` | integer | dense rank 0..n-1 of the sorted unique (`lat`, `lon`); the join key to `pfas_facility_tokens` |
 | `<prefix>_distance_min` | float | distance in km to the nearest source of the group |
-| `<prefix>_count_0_5km`, `_count_5_25km`, `_count_25_50km` | float | sources of the group in each band |
+| `<prefix>_count_0_5km`, `_count_5_25km`, `_count_25_50km` | integer | sources of the group in each band |
 
 Prefixes: the tier-1 categories `producer`, `user`, `presumptive`, and one tier-2 prefix per presumptive
 sector (falling back to the type). `location_id` values can change when new locations appear in the source,
@@ -48,31 +48,3 @@ One row per (`location_id`, `rank`): the 32 nearest facilities of a measurement 
 `pfas_import verify` checks both tables: reconciliation against the import files, the value rules,
 `year` = year of `date`, unique and consecutive ranks sorted by distance, and that every token
 `location_id` exists in `pfas_features`.
-
-## Related findings outside the transform
-
-These do not change the features, but they decide whether BigQuery gets them at all.
-
-1. **The BigQuery dataset does not exist yet.** On 2026-11-06 the project `pfas-trace` has no
-   datasets. Fix: `TARGET=cloud` in `.env`, then `make setup` (runs Terraform, which creates `pfas_import`, see
-   `infra/`).
-2. **Kestra only publishes to BigQuery with `TARGET=cloud`.** The flow
-   `docker/kestra/files/flows/main_pfas-trace.import.yml` (renamed from `full_etl_five_tasks_demo`) reads `TARGET`
-   from the KV store of its namespace (default `local`). Fix: set `TARGET=cloud` in `.env` and run `make setup`
-   (see README, "Cloud").
-3. **Change detection never matches.** `pipeline/extract.py` and `pipeline/transform.py` compare the SHA-256 of
-   the raw file `raw/last_download.parquet` with `pfas_ingestion_state.source_sha256`. `pipeline/load.py`
-   stores the SHA-256 of the feature file `import/last_import.parquet` there instead. The hashes
-   never match, so every run transforms and loads again. Fix: store the raw file hash in `pipeline/load.py`,
-   for example by passing the `sha256` output of the transform task to `load`. The BigQuery path in
-   the stash does not update the state table at all; give it the same fix.
-4. **Wrong default file in `load.py`** (fixed 2026-11-15, now `pipeline/load.py`). `load()` and `main()` defaulted to
-   `RAW_SOURCE_KEY`, so `python -m pfas_import.ingestion.load` read `import/last_download.parquet`, which does not exist.
-   The CLI passes `IMPORT_SOURCE_KEY` and is not affected. Fix: default to `IMPORT_SOURCE_KEY`.
-
-## Optional improvements
-
-- The 60 `*_count_*` columns are float32 here, because `_add_source_features` fills them with NaN
-  first, and BigQuery stores them as FLOAT64. After `_clean_invalid_records`, every measurement has
-  valid coordinates, so no count is ever NaN (checked on the current data: 0 NaN, all whole numbers,
-  maximum 77). Initialise them with 0 and cast to an integer type so BigQuery stores INT64.
