@@ -72,8 +72,9 @@ def test_single_point_query_is_fast():
 
 
 def test_features_match_the_pre_facility_index_implementation(tmp_path):
-    """Same features as main before the merge with FacilityIndex (5d03396); presumptive facilities without
-    sector and type still count in `presumptive_*` (and only there)."""
+    """Same features as main before the merge with FacilityIndex (5d03396), whose 0-5 km band the 0-1, 1-2 and
+    2-5 km bands split; presumptive facilities without sector and type still count in `presumptive_*` (and only
+    there)."""
     import importlib.util
     import subprocess
 
@@ -90,9 +91,28 @@ def test_features_match_the_pre_facility_index_implementation(tmp_path):
     )
     day = dt.date(2026, 1, 1)
     new_out = transform_all(raw_df, day)
-    pd.testing.assert_frame_equal(new_out.features, old.transform_all(raw_df, day).features)
+    old_features = old.transform_all(raw_df, day).features
+    new_features = new_out.features.copy()
+    for prefix in (c.removesuffix("_count_0_5km") for c in old_features if c.endswith("_count_0_5km")):
+        fine = [f"{prefix}_count_{band}km" for band in ("0_1", "1_2", "2_5")]
+        new_features[f"{prefix}_count_0_5km"] = new_features[fine].sum(axis=1)
+    pd.testing.assert_frame_equal(new_features[old_features.columns], old_features, check_dtype=False)
     assert new_out.facilities["source_group"].isna().sum() == 1
     assert new_out.facilities["facility_id"].tolist() == list(range(len(new_out.facilities)))
     assert new_out.facility_tokens["facility_id"].isin(
         new_out.facilities.dropna(subset=["source_group"])["facility_id"]
     ).all()
+
+
+def test_fine_bands_and_density():
+    """Producers 0.5, 1.5, 3 and 20 km north of the measurement: one per band, the 20 km one beyond the density."""
+    lat, lon = 48.0, 2.0
+    km = 180 / (np.pi * 6371.0088)  # degrees of latitude per km on the haversine sphere
+    distances = (0.5, 1.5, 3.0, 20.0)
+    out = transform_all(raw(measurement(lat, lon), *(facility(PRODUCER, lat + d * km, lon) for d in distances)))
+
+    row = out.features.iloc[0]
+    bands = ("0_1", "1_2", "2_5", "5_25", "25_50")
+    assert [row[f"producer_count_{band}km"] for band in bands] == [1, 1, 1, 1, 0]
+    assert np.isclose(row["producer_density_2km"], sum(np.exp(-d / 2) for d in distances[:3]), rtol=1e-5)
+    assert (row["user_density_2km"], row["presumptive_density_2km"]) == (0, 0)

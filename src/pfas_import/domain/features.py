@@ -31,11 +31,21 @@ logger = logging.getLogger(__name__)
 
 EARTH_RADIUS_KM: float = 6371.0088
 BATCH_SIZE: int = 10_000
+# The first 5 km are split into 0-1, 1-2 and 2-5 km, so a cluster right next to a measurement stands out.
 COUNT_BANDS_KM: tuple[tuple[float, float], ...] = (
-    (0.0, 5.0),
+    (0.0, 1.0),
+    (1.0, 2.0),
+    (2.0, 5.0),
     (5.0, 25.0),
     (25.0, 50.0),
 )
+# Density of a source group around a point: the sum of exp(-d / DENSITY_SCALE_KM) over its sources within
+# DENSITY_RADIUS_KM (beyond it a source would add less than exp(-5) = 0.007). Ten sources at 0.5 km score
+# 7.8, ten at 4.9 km 0.9, where the 0-5 km count gives 10 for both.
+DENSITY_SCALE_KM: float = 2.0
+DENSITY_RADIUS_KM: float = 10.0
+DENSITY_SUFFIX: str = f"density_{DENSITY_SCALE_KM:g}km"
+assert DENSITY_RADIUS_KM <= COUNT_BANDS_KM[-1][1], "FacilityIndex.features reads the density from the band query"
 # Mainland France including Corsica. Drops the overseas departments (Guadeloupe, Martinique,
 # French Guiana, Réunion, Mayotte) and a few mainland records with broken coordinates.
 MAINLAND_FRANCE_LAT: tuple[float, float] = (41.3, 51.1)
@@ -285,7 +295,26 @@ def facilities_table(mainland_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _feature_columns(prefix: str) -> list[str]:
-    return [f"{prefix}_distance_min"] + [f"{prefix}_count_{lo:g}_{hi:g}km" for lo, hi in COUNT_BANDS_KM]
+    """Distance, band counts and density of a source group, in this order."""
+    return [
+        f"{prefix}_distance_min",
+        *(f"{prefix}_count_{lo:g}_{hi:g}km" for lo, hi in COUNT_BANDS_KM),
+        f"{prefix}_{DENSITY_SUFFIX}",
+    ]
+
+
+def _counts_and_density(distances_rad: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
+    """Band counts (one array per COUNT_BANDS_KM band) and density per point, from `query_radius`'s array of
+    distance arrays (radians) up to the last band's outer radius."""
+    n = len(distances_rad)
+    point = np.repeat(np.arange(n), [len(d) for d in distances_rad])
+    flat = np.concatenate(distances_rad)
+    # `<=` as in `query_radius`, so a source right at a band border is counted as with count_only=True.
+    within = {hi: np.bincount(point[flat <= hi / EARTH_RADIUS_KM], minlength=n) for _, hi in COUNT_BANDS_KM}
+    counts = [within[hi] - (within[lo] if i else 0) for i, (lo, hi) in enumerate(COUNT_BANDS_KM)]
+    near = flat <= DENSITY_RADIUS_KM / EARTH_RADIUS_KM
+    density = np.bincount(point[near], weights=np.exp(-flat[near] * EARTH_RADIUS_KM / DENSITY_SCALE_KM), minlength=n)
+    return counts, density
 
 
 def _tree(facilities: pd.DataFrame) -> BallTree | None:
@@ -320,37 +349,34 @@ class FacilityIndex:
         return cls(facilities=facilities, _trees=trees, _all_tree=_tree(facilities.loc[group.notna()]))
 
     def features(self, points: pd.DataFrame) -> pd.DataFrame:
-        """Nearest-source distance and band counts per source group, one row per point (same index).
+        """Nearest-source distance, band counts and density per source group, one row per point (same index).
 
-        float32 distances and int32 counts keep the table small; counts are float32 (NaN) only when a point
-        has no valid coordinates.
+        float32 distances and densities and int32 counts keep the table small; counts are float32 (NaN) only
+        when a point has no valid coordinates.
         """
         valid, coords = _get_measurement_coordinates(points)
         positions = np.flatnonzero(valid)
         count_dtype, count_fill = (np.int32, 0) if valid.all() else (np.float32, np.nan)
         columns: dict[str, np.ndarray] = {}
         for prefix, tree in self._trees.items():
-            distance_column, *count_columns = _feature_columns(prefix)
+            distance_column, *count_columns, density_column = _feature_columns(prefix)
             columns[distance_column] = np.full(len(points), np.nan, dtype=np.float32)
             for column in count_columns:
                 columns[column] = np.full(len(points), count_fill, dtype=count_dtype)
+            columns[density_column] = np.full(len(points), np.nan, dtype=np.float32)
             for start in range(0, len(positions), BATCH_SIZE):
                 rows = positions[start:start + BATCH_SIZE]
                 batch = coords[rows]
                 if tree is None:
-                    for column in count_columns:
+                    for column in (*count_columns, density_column):
                         columns[column][rows] = 0
                     continue
                 columns[distance_column][rows] = tree.query(batch, k=1)[0][:, 0] * EARTH_RADIUS_KM
-                # Cumulative counts within each upper bound, then differences give the disjoint bands.
-                cumulative = {
-                    hi: np.asarray(
-                        tree.query_radius(batch, r=hi / EARTH_RADIUS_KM, count_only=True), dtype=np.int32
-                    )
-                    for _, hi in COUNT_BANDS_KM
-                }
-                for i, (lo, hi) in enumerate(COUNT_BANDS_KM):
-                    columns[f"{prefix}_count_{lo:g}_{hi:g}km"][rows] = cumulative[hi] - (cumulative[lo] if i else 0)
+                # One radius query up to the outer band (it covers DENSITY_RADIUS_KM too) gives counts and density.
+                _, nearby = tree.query_radius(batch, r=COUNT_BANDS_KM[-1][1] / EARTH_RADIUS_KM, return_distance=True)
+                counts, columns[density_column][rows] = _counts_and_density(nearby)
+                for column, band_counts in zip(count_columns, counts):
+                    columns[column][rows] = band_counts
         return pd.DataFrame(columns, index=points.index)
 
     def tokens(self, points: pd.DataFrame, location_ids: np.ndarray) -> pd.DataFrame:

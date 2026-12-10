@@ -26,11 +26,12 @@ One row per measurement in mainland France (incl. Corsica).
 | `year` | integer | year of the measurement, taken from the source column `year` (equals the year of `date`) |
 | `location_id` | integer | dense rank 0..n-1 of the sorted unique (`lat`, `lon`); the join key to `pfas_locations` and `pfas_facility_tokens` |
 | `<prefix>_distance_min` | float | distance in km to the nearest source of the group |
-| `<prefix>_count_0_5km`, `_count_5_25km`, `_count_25_50km` | integer | sources of the group in each band |
+| `<prefix>_count_0_1km`, `_count_1_2km`, `_count_2_5km`, `_count_5_25km`, `_count_25_50km` | integer | sources of the group in each band |
+| `<prefix>_density_2km` | float | Σ exp(−d / 2 km) over the sources of the group within 10 km, d in km; 0 without one |
 
 Prefixes: the tier-1 categories `producer`, `user`, `presumptive`, and one tier-2 prefix per presumptive
 sector (falling back to the type). The tier-2 prefixes come from the data: when the source adds, renames or
-removes a sector, the next publication has four columns more or fewer. `verify` reports that as a warning
+removes a sector, the next publication has seven columns more or fewer. `verify` reports that as a warning
 (`publications: feature columns equal the previous publication`); `pfas_trace` reads the columns
 dynamically. In the history table the columns of all publications exist; the ones a publication doesn't
 have are NULL in its rows.
