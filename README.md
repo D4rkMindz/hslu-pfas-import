@@ -6,14 +6,15 @@ features for every PFAS measurement in mainland France from the distance to near
 them to BigQuery and checks the result. The same code runs locally against SeaweedFS and PostgreSQL.
 
 - **Quick start**: [`make setup`](#quick-start), then run the Kestra flow `pfas-trace.import`.
-- **Check the result**: [Verify the result](#verify-the-result) and the [verification queries](#verification-queries).
+- **Check the result**: [Verify the result](#verify-the-result), the [verification queries](#verification-queries) and
+  [screenshots of a cloud run](#evidence-from-a-cloud-run).
 - **Architecture**: [final diagram and its evolution from v0.1](#architecture).
 
 | Contents                                                                                                                         |
 |----------------------------------------------------------------------------------------------------------------------------------|
 | [Use case](#use-case) · [Team](#team) · [Data source](#data-source) · [Architecture](#architecture)                              |
 | [Setup](#setup) · [Pipeline](#pipeline): [ingestion](#ingestion), [transformations](#transformations), [data model](#data-model), [partitioning and clustering](#partitioning-and-clustering), [orchestration](#orchestration) |
-| [Verify the result](#verify-the-result) · [Known limitations](#known-limitations) · [Development](#development)                   |
+| [Verify the result](#verify-the-result) · [Evidence](#evidence-from-a-cloud-run) · [Known limitations](#known-limitations) · [Development](#development) |
 
 # Use case
 
@@ -550,6 +551,34 @@ GROUP BY distance ORDER BY MIN(producer_distance_min);
 
 Expected: query 2 returns `0, 0`; query 3 shows a yearly `PARTITION BY` on `date` and `CLUSTER BY matrix,
 location_id` for `pfas_features`, and one partition per year from 2010 to 2026.
+
+## Evidence from a cloud run
+
+Screenshots of 2026-12-10, against the GCP project `pfas-trace` (the local Kestra 1.1 with `TARGET=cloud`; the server
+atc.darker.dev runs the same flows).
+
+The flow `import` with a new source file: `extract`, `transform`, `load` and `verify`, 6 minutes.
+
+![Kestra execution of import](docs/evidence/kestra-run-gantt.png)
+
+The `verify` log of that run: 91 of 92 checks passed, the one warning is the expected duplicate rows (see above).
+
+![verify log](docs/evidence/kestra-verify-log.png)
+
+`pfas_features` in BigQuery: partitioned by year on `date`, clustered by `matrix, location_id`, 730,636 rows in 17
+partitions.
+
+![BigQuery table details](docs/evidence/bigquery-pfas-features-details.png)
+
+The dry run of "since 2024, drinking water, average per location" from
+[Partitioning and clustering](#partitioning-and-clustering): 5.8 MB of 527 MB.
+
+![BigQuery dry run](docs/evidence/bigquery-dry-run.png)
+
+A run with `download = false` ([reprocessing an old snapshot](#orchestration)): `extract` hashes the raw file in the
+bucket instead of downloading the source. Here it was the published one, so `transform` and `load` were skipped.
+
+![extract without download](docs/evidence/kestra-backfill-no-download.png)
 
 # Known limitations
 
