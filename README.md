@@ -634,8 +634,9 @@ publication, read from the history.
 
 ## Evidence from a cloud run
 
-Screenshots of 2026-12-10, against the GCP project `pfas-trace`. The Kestra runs are from the server atc.darker.dev
-(Kestra 2.0, namespace `pfas-import.demo`, image `ghcr.io/d4rkmindz/hslu-pfas-import:latest`).
+Screenshots of 2026-12-10, against the GCP project `pfas-trace`: the Kestra runs on the server atc.darker.dev
+(Kestra 2.0, namespace `pfas-import.demo`, image `ghcr.io/d4rkmindz/hslu-pfas-import:latest`), the tables in the
+BigQuery console after that run.
 
 The flow `import`, the first run with the history and the dimensions: `extract`, `transform`, `load` and `verify`,
 4 minutes 21 seconds. `extract` found no publication in `pfas_publications` yet, so `transform` and `load` ran.
@@ -668,20 +669,25 @@ The tables after that run (`bq ls pfas_import`, and the partitions from `INFORMA
   pfas_locations_history         20261210           38,991    25.0
 ```
 
-`pfas_features` in the BigQuery console: partitioned by year on `date`, clustered by `matrix, location_id`, 730,636
-rows in 17 partitions (taken before the `publication_date` column was added: 527 MB, now 533 MB).
+`pfas_features`: partitioned by year on `date`, clustered by `matrix, location_id`, 730,636 rows in 17 partitions,
+533 MB.
 
 ![BigQuery table details](docs/evidence/bigquery-pfas-features-details.png)
 
+`pfas_features_history`: partitioned by day on `publication_date`, clustered like `pfas_features`; one partition so
+far, the publication of 2026-12-10, with the same 730,636 rows.
+
+![BigQuery history table details](docs/evidence/bigquery-pfas-features-history-details.png)
+
 The dry run of "since 2024, drinking water, average per location" from
-[Partitioning and clustering](#partitioning-and-clustering): 5.8 MB of 527 MB (the same 5.8 MB after the
-`publication_date` column was added).
+[Partitioning and clustering](#partitioning-and-clustering): 5.8 MB of 533 MB.
 
 ![BigQuery dry run](docs/evidence/bigquery-dry-run.png)
 
-A run with `download = false` ([reprocessing an old snapshot](#orchestration)), on the local Kestra 1.1 with
-`TARGET=cloud` (the server gets the `download` input with the merge to `main`): `extract` hashes the raw file in the
-bucket instead of downloading the source. Here it was the published one, so `transform` and `load` were skipped.
+`extract --no-download` ([reprocessing an old snapshot](#orchestration)), the step that `import` runs with
+`download = false`, here started on its own with the flow `step` (the server's `import` gets the input `download` with
+the merge to `main`): `extract` hashes the raw file in the bucket instead of downloading the source and compares it
+with the last publication in `pfas_publications`. It was the published one, so `transform` and `load` would be skipped.
 
 ![extract without download](docs/evidence/kestra-backfill-no-download.png)
 
