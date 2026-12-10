@@ -459,25 +459,33 @@ def transform_all(df: pd.DataFrame, publication_date: dt.date | None = None) -> 
     mainland_df = filter_mainland_france(df)
     logger.info("Mainland France filter: keeping %s of %s records", len(mainland_df), len(df))
 
-    logger.info("Building the facility index and extracting features...")
+    logger.info("Building the facility index...")
     facilities_df = facilities_table(mainland_df)
     index = FacilityIndex.build(facilities_df)
     feature_df = _measurements(mainland_df)
     del mainland_df  # reduce RAM usage
-    feature_df = pd.concat([feature_df, index.features(feature_df)], axis=1)
 
     logger.info("Converting to datetime and adding year and location ids...")
     feature_df["date"] = pd.to_datetime(feature_df["date"])
     feature_df["year"] = pd.to_numeric(feature_df["year"], errors="coerce").astype("Int64")
     _add_location_ids(feature_df)
-
     # Before `_compress_dataframe`, which may round the coordinates.
-    logger.info("Starting facility token extraction...")
     locations = (
         feature_df[[LOCATION_ID_COLUMN, "lat", "lon"]]
         .drop_duplicates(LOCATION_ID_COLUMN)
         .sort_values(LOCATION_ID_COLUMN)
     )
+
+    # The features depend on the place only: once per location (~39,000) instead of per measurement (~730,000)
+    # keeps the transform within the 2 GB of a pipeline step (docker/kestra/files/flows/main_pfas-trace.step.yml).
+    logger.info("Extracting features for %s locations...", len(locations))
+    # Downcast on 39,000 rows, so the join doesn't widen 730,000 rows to int32 first.
+    location_features = _compress_dataframe(index.features(locations.set_index(LOCATION_ID_COLUMN)))
+    feature_df = feature_df.join(location_features, on=LOCATION_ID_COLUMN)
+    del location_features
+    feature_df[LOCATION_ID_COLUMN] = feature_df.pop(LOCATION_ID_COLUMN)  # last column, as before
+
+    logger.info("Starting facility token extraction...")
     tokens_df = index.tokens(locations, locations[LOCATION_ID_COLUMN].to_numpy())
     logger.info(
         "Facility tokens: %s rows for %s of %s locations",
