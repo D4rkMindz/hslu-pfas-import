@@ -39,6 +39,8 @@ every publication (`<table>_history`), so a model can be trained again on exactl
 month ([Data model](#data-model)). Every transformation below exists to produce these features; see
 [Transformations](#transformations).
 
+Please note, that this project is used as data source for the [PFAS-trace](https://github.com/D4rkmindz/pfas-trace) (DSPRO2) project. Therefore, some further commits will occur after the project submission deadline on 10.12.2026 20:00 (submission state can be found in release [v1.0.0](https://github.com/D4rkMindz/hslu-pfas-import/releases/tag/v1.0.0)).
+
 # Team
 
 | Member        | Contribution                                                                                               |
