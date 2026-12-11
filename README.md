@@ -93,7 +93,7 @@ Source: [`docs/architecture/architecture-final.drawio`](docs/architecture/archit
 
 **Where it runs.** Production runs on the server atc.darker.dev, self-hosted by Björn Pfoster: Kestra 2.0 with
 `TARGET=cloud` on the GCP project `pfas-trace`. A sync flow on the server pulls the flows of this repository every
-15 minutes (or when started by hand) into its own namespace. The steps run in the image
+15 minutes (or when started by hand) into the namespace `pfas-trace`, as locally. The steps run in the image
 `ghcr.io/d4rkmindz/hslu-pfas-import:latest`, which GitHub Actions builds after CI passes on `main`
 (`.github/workflows/publish-image.yml`); the server pulls it before every step (`PULL_POLICY=ALWAYS`). The local
 docker compose stack (Kestra 1.1, [Setup](#setup)) is for development: the same flows with the locally built image.
@@ -271,8 +271,8 @@ Two flows in the namespace `pfas-trace` (`docker/kestra/files/flows/`): `import`
 `step` reads its settings from the [KV store](https://kestra.io/docs/concepts/kv-store) of its namespace
 (`kv('TARGET')`, `kv('POSTGRES_HOST')`, ...), and passwords and keys from Kestra secrets (`secret('PFAS_...')`).
 `make setup` writes the KV store from `.env`/`.env.docker` (see `scripts/setup.sh`, step `kv`), `make up` the secrets.
-So the same flows run unchanged on the server atc.darker.dev, which has its own KV store and secrets in its own
-namespace (there, `IMAGE` and `PULL_POLICY=ALWAYS` select the published image). The values are in the
+So the same flows run unchanged on the server atc.darker.dev, which has its own KV store and secrets
+(there, `IMAGE` and `PULL_POLICY=ALWAYS` select the published image). The values are in the
 Kestra UI under Namespaces > `pfas-trace` > KV Store.
 
 # Pipeline

@@ -36,7 +36,7 @@ tasks:
   # repeat: extract overwrites the download, transform its files, load replaces the tables as a whole.
   - id: extract
     type: io.kestra.plugin.core.flow.Subflow
-    # The namespace this flow runs in (the server atc.darker.dev syncs it into another one)
+    # The namespace this flow runs in
     namespace: "{{ flow.namespace }}"
     flowId: step
     inputs:
@@ -49,9 +49,12 @@ tasks:
       maxInterval: PT10M
       maxAttempts: 3
 
+  # Kestra 2.0.9 sometimes drops the subflow's outputs on the way back (extract then has only state and
+  # executionId, and the If failed on 2026-12-11). Unknown counts as changed: transform and load run, as with
+  # `force`, instead of failing the execution or skipping a new source.
   - id: if_source_changed
     type: io.kestra.plugin.core.flow.If
-    condition: "{{ inputs.force or outputs.extract.outputs.result.changed }}"
+    condition: "{{ inputs.force or (outputs.extract.outputs.result.changed ?? true) }}"
     then:
       - id: transform
         type: io.kestra.plugin.core.flow.Subflow
