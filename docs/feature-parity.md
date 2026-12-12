@@ -24,6 +24,7 @@ One row per measurement in mainland France (incl. Corsica).
 | `publication_date` | date | the publication the row belongs to: the day of its transform run (UTC), the same in every row and table of one publication |
 | `date`, `lat`, `lon`, `name`, `city`, `pfas_sum`, `matrix`, `unit`, `type`, `sector`, `dataset_name` | | measurement columns of the source |
 | `year` | integer | year of the measurement, taken from the source column `year` (equals the year of `date`) |
+| `sample_id` | integer | the row number of the measurement in the raw file (0-based, counted over the whole file before any filtering): unique within a publication, the join key to `pfas_substances` |
 | `n_substances` | integer, nullable | substances the sample lists, detected or below the detection limit; NULL for datasets in which fewer than 90% of samples list a non-detect, because there the list may hold only detected substances |
 | `month` | integer | month of `date`, 1-12 |
 | `location_id` | integer | dense rank 0..n-1 of the sorted unique (`lat`, `lon`); the join key to `pfas_locations` and `pfas_facility_tokens` |
@@ -81,6 +82,25 @@ One row per measurement location (`location_id`), written to `last_locations.par
 `pfas_features`, with the same values. The proximity features depend on the place only, so they are
 attributes of the location; `pfas_features` repeats them on every measurement for the model.
 
+## pfas_substances
+
+One row per (`sample_id`, `substance`) that the lab of a measurement analysed, written to
+`last_substances.parquet`, so a model can learn each chemical separately. Only samples that are rows of
+`pfas_features` appear. It is built from the `pfas_values` list of the raw file in a second pass over it
+(the parsed rows would not fit next to the first pass in the memory of a pipeline step).
+
+| Column | Type | Meaning |
+|---|---|---|
+| `publication_date` | date | as in `pfas_features` |
+| `sample_id` | integer | the measurement in `pfas_features` |
+| `substance` | string | the substance name of the source, e.g. `PFOS` |
+| `value` | float | the detected value in the unit of the measurement; 0 when the substance was not detected |
+| `detected` | boolean | the list gives a numeric value above 0 without `less_than` |
+
+Several entries of one substance in a sample (isomers) are one row: `value` is the sum of the detected values,
+`detected` is true if any entry was. Invalid or missing `pfas_values` and entries without a substance name
+give no rows. The sum of `value` over a sample is `pfas_sum` (the source's own total) in most samples.
+
 ## pfas_publications
 
 One row per publication: `publication_date`, `source_sha256` and `source_key` (the raw file it was made from),
@@ -95,4 +115,4 @@ publication, partitioned by `publication_date`. A publication of the same day re
 history against the import files, the value rules, `year` = year of `date`, unique and consecutive ranks
 sorted by distance, unique `facility_id` and `location_id` in the dimensions, that every token
 `location_id` exists in `pfas_features`, every token `facility_id` in `pfas_facilities`, every feature
-`location_id` in `pfas_locations`, and that the publication is recorded in `pfas_publications`.
+`location_id` in `pfas_locations`, every substance `sample_id` in `pfas_features`, and that the publication is recorded in `pfas_publications`.
