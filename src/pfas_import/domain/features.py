@@ -16,6 +16,7 @@ the run as its first column:
 without a measurement. `transform` returns only the features, for callers that need just that table.
 """
 import datetime as dt
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -57,7 +58,7 @@ MAX_PREFIX_LENGTH: int = POSTGRES_MAX_IDENTIFIER_LENGTH - max(
 )
 NOT_ELSEWHERE_CLASSIFIED: str = "_n_e_c"
 MEASUREMENT_COLUMNS: list[str] = [
-    "date", "year", "lat", "lon", "name", "city", "pfas_sum", "matrix", "unit", "type", "sector",
+    "date", "year", "lat", "lon", "name", "city", "pfas_sum", "matrix", "unit", "type", "sector", "dataset_name",
 ]
 LOCATION_ID_COLUMN: str = "location_id"
 FACILITY_ID_COLUMN: str = "facility_id"
@@ -65,7 +66,16 @@ FACILITY_ID_COLUMN: str = "facility_id"
 PUBLICATION_DATE_COLUMN: str = "publication_date"
 # The raw columns transform_all reads. The others are mostly free text (details, pfas_values, source_text)
 # that took ~3 GB in memory and got the task OOM-killed.
-RAW_COLUMNS: list[str] = ["category", "country", *MEASUREMENT_COLUMNS]
+# `pfas_values` is the exception: `prepare_raw_batch` replaces it per read batch by its count, so its text
+# never stays in memory.
+RAW_COLUMNS: list[str] = ["category", "country", *MEASUREMENT_COLUMNS, "pfas_values"]
+SUBSTANCE_COUNT_COLUMN: str = "n_substances"
+_NON_DETECT_COLUMN: str = "_lists_non_detect"
+# Below this share of samples listing a non-detect, a dataset's lists may hold only detected substances, so
+# the count would leak the result.
+MIN_NON_DETECT_SHARE: float = 0.9
+# Per-measurement columns that are not source columns.
+DERIVED_MEASUREMENT_COLUMNS: list[str] = [SUBSTANCE_COUNT_COLUMN, "month"]
 
 # Facility tokens: the K nearest facilities of a measurement location, up to MAX_FACILITY_KM away.
 # With K=32 the median location keeps all facilities within 50 km (median count 17, p90 51).
@@ -107,6 +117,34 @@ def filter_mainland_france(df: pd.DataFrame) -> pd.DataFrame:
             & lon.between(*MAINLAND_FRANCE_LON)
     )
     return df.loc[inside]
+
+
+def add_substance_counts(df: pd.DataFrame) -> pd.DataFrame:
+    """Replace `pfas_values` (JSON list of substances) by `n_substances` (entries, detected or not; NA when
+    missing or invalid) and `_lists_non_detect` (any entry has `less_than`)."""
+    texts = df["pfas_values"] if "pfas_values" in df.columns else pd.Series(pd.NA, index=df.index)
+    counts: list = []
+    non_detects: list[bool] = []
+    for text in texts:
+        try:
+            entries = json.loads(text)
+        except (TypeError, ValueError):
+            entries = None
+        if not isinstance(entries, list):
+            counts.append(pd.NA)
+            non_detects.append(False)
+            continue
+        counts.append(len(entries))
+        non_detects.append(any(isinstance(e, dict) and e.get("less_than") is not None for e in entries))
+    result = df.drop(columns=["pfas_values"], errors="ignore")
+    result[SUBSTANCE_COUNT_COLUMN] = pd.array(counts, dtype="Int16")
+    result[_NON_DETECT_COLUMN] = non_detects
+    return result
+
+
+def prepare_raw_batch(df: pd.DataFrame) -> pd.DataFrame:
+    """The batch filter of the transform step: mainland France only, `pfas_values` replaced by its counts."""
+    return add_substance_counts(filter_mainland_france(df))
 
 
 def _normalize_feature_name(value: str) -> str:
@@ -159,7 +197,7 @@ def _measurements(df: pd.DataFrame) -> pd.DataFrame:
         logger.warning("Dropping %s measurements with an unparseable date", unparseable_dates)
 
     valid: pd.Series = measurements & df[["lat", "lon"]].notna().all(axis=1) & has_date
-    return df.loc[valid, MEASUREMENT_COLUMNS].copy().reset_index(drop=True)
+    return df.loc[valid, [*MEASUREMENT_COLUMNS, SUBSTANCE_COUNT_COLUMN, _NON_DETECT_COLUMN]].copy().reset_index(drop=True)
 
 
 def _presumptive_with_groups(df: pd.DataFrame, keep_ungrouped: bool = False) -> pd.DataFrame:
@@ -444,7 +482,7 @@ def _locations(feature_df: pd.DataFrame) -> pd.DataFrame:
     """One row per `location_id`: its coordinates and proximity features, as in the feature table."""
     location_columns = [
         LOCATION_ID_COLUMN, "lat", "lon",
-        *(c for c in feature_df.columns if c not in MEASUREMENT_COLUMNS and c != LOCATION_ID_COLUMN),
+        *(c for c in feature_df.columns if c not in MEASUREMENT_COLUMNS + DERIVED_MEASUREMENT_COLUMNS and c != LOCATION_ID_COLUMN),
     ]
     return (
         feature_df[location_columns]
@@ -457,6 +495,8 @@ def _locations(feature_df: pd.DataFrame) -> pd.DataFrame:
 def transform_all(df: pd.DataFrame, publication_date: dt.date | None = None) -> TransformOutput:
     """Extract the published tables from the raw dataset; `publication_date` defaults to today (UTC)."""
     mainland_df = filter_mainland_france(df)
+    if SUBSTANCE_COUNT_COLUMN not in mainland_df.columns:  # not prepared per batch, e.g. in tests
+        mainland_df = add_substance_counts(mainland_df)
     logger.info("Mainland France filter: keeping %s of %s records", len(mainland_df), len(df))
 
     logger.info("Building the facility index...")
@@ -464,10 +504,14 @@ def transform_all(df: pd.DataFrame, publication_date: dt.date | None = None) -> 
     index = FacilityIndex.build(facilities_df)
     feature_df = _measurements(mainland_df)
     del mainland_df  # reduce RAM usage
+    share = feature_df.groupby("dataset_name", dropna=False)[_NON_DETECT_COLUMN].transform("mean")
+    feature_df[SUBSTANCE_COUNT_COLUMN] = feature_df[SUBSTANCE_COUNT_COLUMN].mask(share < MIN_NON_DETECT_SHARE).astype("Int16")
+    feature_df = feature_df.drop(columns=_NON_DETECT_COLUMN)
 
     logger.info("Converting to datetime and adding year and location ids...")
     feature_df["date"] = pd.to_datetime(feature_df["date"])
     feature_df["year"] = pd.to_numeric(feature_df["year"], errors="coerce").astype("Int64")
+    feature_df["month"] = feature_df["date"].dt.month.astype("Int8")
     _add_location_ids(feature_df)
     # Before `_compress_dataframe`, which may round the coordinates.
     locations = (
