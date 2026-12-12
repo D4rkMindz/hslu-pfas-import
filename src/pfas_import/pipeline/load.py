@@ -35,23 +35,28 @@ def run(
 ) -> None:
     published = publication.tables
     feature_df = files.read_import(import_file)
-    tables = [
-        (published.features, feature_df),
-        (published.facility_tokens, files.read_import(tokens_file)),
-        (published.facilities, files.read_import(FACILITIES_KEY)),
-        (published.locations, files.read_import(LOCATIONS_KEY)),
-        (published.substances, files.read_import(SUBSTANCES_KEY)),
-    ]
     publication_date = feature_df[PUBLICATION_DATE_COLUMN].iloc[0]
-    logger.info("Starting publication %s to %s", publication_date, ", ".join(table.name for table, _ in tables))
+    feature_columns = [str(c) for c in feature_df.columns]
+    others = [
+        (published.facility_tokens, tokens_file),
+        (published.facilities, FACILITIES_KEY),
+        (published.locations, LOCATIONS_KEY),
+        (published.substances, SUBSTANCES_KEY),
+    ]
+    names = [published.features.name] + [table.name for table, _ in others]
+    logger.info("Starting publication %s to %s", publication_date, ", ".join(names))
 
     source_sha256 = files.raw_sha256(raw_file)
 
     transaction_started_at = time.monotonic()
     with publication.state.transaction():
-        for table, df in tables:
-            table.publish(df)
-        publication.state.save(publication_date, source_sha256, raw_file, [str(c) for c in feature_df.columns])
+        published.features.publish(feature_df)
+        del feature_df
+        # One table in memory at a time: all five together (~1.7 GB, the substances ~19 million rows of it)
+        # exceed the 2 GB of a pipeline step.
+        for table, key in others:
+            table.publish(files.read_import(key))
+        publication.state.save(publication_date, source_sha256, raw_file, feature_columns)
 
     logger.info(
         "Publication %s committed successfully in %.1f s",
