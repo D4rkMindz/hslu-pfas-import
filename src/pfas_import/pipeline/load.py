@@ -1,4 +1,4 @@
-"""`pfas_import load`: publish the four import files and record the publication in the store TARGET selects.
+"""`pfas_import load`: publish the five import files and record the publication in the store TARGET selects.
 
 Each table is added to its history (`<table>_history`, the partition of its `publication_date`) and
 replaces the current table (`repository/features.py`). The publication (`pfas_publications`) is recorded
@@ -19,6 +19,7 @@ from pfas_import.repository.files import (
     IMPORT_SOURCE_KEY,
     LOCATIONS_KEY,
     RAW_SOURCE_KEY,
+    SUBSTANCES_KEY,
     DatasetFiles,
 )
 
@@ -39,6 +40,7 @@ def run(
         (published.facility_tokens, files.read_import(tokens_file)),
         (published.facilities, files.read_import(FACILITIES_KEY)),
         (published.locations, files.read_import(LOCATIONS_KEY)),
+        (published.substances, files.read_import(SUBSTANCES_KEY)),
     ]
     publication_date = feature_df[PUBLICATION_DATE_COLUMN].iloc[0]
     logger.info("Starting publication %s to %s", publication_date, ", ".join(table.name for table, _ in tables))

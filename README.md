@@ -27,12 +27,15 @@ model that predicts the PFAS concentration of a measurement (`pfas_sum`) from th
 location: production sites, known PFAS users and presumptive sources such as airports, military sites and
 industrial sectors.
 
-**Data product.** Two BigQuery tables, published monthly, that the model reads without further preparation:
+**Data product.** Three BigQuery tables, published monthly, that the model reads without further preparation:
 
 - `pfas_features`: one row per measurement, with the label `pfas_sum` and the proximity features (distance to
   the nearest source and number of sources in distance bands, per source group);
 - `pfas_facility_tokens`: the 32 nearest facilities of every measurement location (distance and direction), for
   a model that looks at the individual facilities instead of aggregates.
+
+- `pfas_substances`: one row per sample and chemical (`sample_id`, `substance`, `value`, `detected`), for a model
+  that learns each chemical separately;
 
 Around them: the dimensions `pfas_locations`, `pfas_facilities` and `pfas_publications`, and the history of
 every publication (`<table>_history`), so a model can be trained again on exactly the data of an earlier
@@ -336,6 +339,7 @@ The column contract with `pfas_trace` is described in [`docs/feature-parity.md`]
 |-------------------------|------------|--------------------------------------------------------------------------------------------------------|----------------|
 | `pfas_features`         | fact       | one measurement in mainland France: one analysis of one sample at one place and date, as published by the source | 730,636 |
 | `pfas_facility_tokens`  | bridge     | one facility near one measurement location: (`location_id`, `rank`), rank 1 = nearest, with its `facility_id` | 1,220,321 |
+| `pfas_substances`       | fact       | one substance analysed in one sample: (`sample_id`, `substance`), with its detected value               | ~25 million |
 | `pfas_locations`        | dimension  | one measurement location (`location_id`): coordinates and proximity features                            | ~39,000 |
 | `pfas_facilities`       | dimension  | one PFAS source facility (`facility_id`): coordinates, group, category, type, sector, name, city         | ~1,500 |
 | `pfas_publications`     | dimension  | one publication (`publication_date`): hash and key of the raw file, feature columns, time               | 1 per month |
@@ -380,6 +384,7 @@ versions in the buckets (`source_sha256` in `pfas_publications` identifies the o
 |------------------------|----------------------------|-------------------------|------------------------------------------------------------------------------------------|
 | `pfas_features`        | by year of `date` (17 partitions, 15k–79k rows each) | `matrix`, `location_id` | trends over years, recent data only; one medium at a time (e.g. drinking water); joins to the tokens on `location_id`; `pfas_trace` reads everything |
 | `pfas_facility_tokens` | none                       | `location_id`           | joined on `location_id`, looked up per location                                          |
+| `pfas_substances`      | none                       | `sample_id`             | joined on `sample_id`, read per sample                                                   |
 | `pfas_locations`, `pfas_facilities`, `pfas_publications` | none | none          | small (up to 39k rows), read whole or joined                                             |
 | `<table>_history`      | by day of `publication_date` | as the current table  | one publication at a time (`WHERE publication_date = ...`): reads one partition          |
 
@@ -467,9 +472,9 @@ With `TARGET=local`, the Parquet files go to S3 or to a local folder, set by `OB
 
 # Verify the result
 
-`pfas_import verify` checks the published tables, `pfas_features`, `pfas_facility_tokens`, `pfas_facilities` and
-`pfas_locations`: each must hold exactly the content of its import file (`import/last_import.parquet`,
-`last_facility_tokens.parquet`, `last_facilities.parquet`, `last_locations.parquet`), so must its publication in
+`pfas_import verify` checks the published tables, `pfas_features`, `pfas_facility_tokens`, `pfas_facilities`,
+`pfas_locations` and `pfas_substances`: each must hold exactly the content of its import file (`import/last_import.parquet`,
+`last_facility_tokens.parquet`, `last_facilities.parquet`, `last_locations.parquet`, `last_substances.parquet`), so must its publication in
 `<table>_history`, the keys must be unique and every reference must find its row, the publication must be recorded
 in `pfas_publications`, and the values must make sense. `docs/feature-parity.md` describes the tables. It is
 independent of the other steps: it reads the import files and the published tables itself and shares no logic with
@@ -558,6 +563,9 @@ The facility token table gets its own block; every check name starts with `facil
 | ranks are consecutive from 1 and sorted by distance      | error    | a rank is skipped, or a higher rank is closer than the rank before it                            |
 | every location_id exists in the feature table            | error    | a token points to a location that `pfas_features` does not have                                  |
 | every facility_id exists in the facility table           | error    | a token points to a facility that `pfas_facilities` does not have                                |
+
+The substance table gets a block, every check name starts with `substances:` (schema, reconciliation with
+`last_substances.parquet`, no NULL in any column, and `substances: every sample_id exists in the feature table`).
 
 The dimensions get a block each (`facilities:`, `locations:`), the history of every table one (`history:`,
 `facility tokens: history:`, ...), and the publication one (`publications:`):

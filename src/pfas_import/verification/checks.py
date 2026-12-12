@@ -27,11 +27,12 @@ PUBLICATION_DATE = "publication_date"
 # Measurement columns of the feature table (contract with the data science project `pfas_trace`).
 BASE_COLUMNS: tuple[str, ...] = (
     PUBLICATION_DATE, "date", "year", "lat", "lon", "name", "city", "pfas_sum", "matrix", "unit", "type", "sector",
-    "dataset_name", "n_substances", "month", "location_id",
+    "dataset_name", "sample_id", "n_substances", "month", "location_id",
 )
 # These may never be NULL. `city` and `sector` may, they are empty in the source.
 NOT_NULL_COLUMNS: tuple[str, ...] = (
     PUBLICATION_DATE, "date", "year", "lat", "lon", "name", "pfas_sum", "matrix", "unit", "month", "location_id",
+    "sample_id",
 )
 
 # Facility tokens: the nearest facilities per measurement location, joined to the features on location_id
@@ -52,6 +53,10 @@ FACILITY_NOT_NULL_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "facility_id", "
 LOCATION_LABEL = "locations: "
 LOCATION_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "location_id", "lat", "lon")
 LOCATION_NOT_NULL_COLUMNS: tuple[str, ...] = LOCATION_COLUMNS
+# The substances: one row per (sample_id, substance), `sample_id` joins them to the features.
+SUBSTANCE_LABEL = "substances: "
+SUBSTANCE_COLUMNS: tuple[str, ...] = (PUBLICATION_DATE, "sample_id", "substance", "value", "detected")
+SUBSTANCE_NOT_NULL_COLUMNS: tuple[str, ...] = SUBSTANCE_COLUMNS
 HISTORY_LABEL = "history: "
 PUBLICATIONS_LABEL = "publications: "
 MAX_TOKEN_RANK = 32

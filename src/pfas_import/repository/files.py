@@ -13,6 +13,7 @@ IMPORT_SOURCE_KEY: str = "last_import.parquet"
 FACILITY_TOKENS_KEY: str = "last_facility_tokens.parquet"
 FACILITIES_KEY: str = "last_facilities.parquet"
 LOCATIONS_KEY: str = "last_locations.parquet"
+SUBSTANCES_KEY: str = "last_substances.parquet"
 
 
 class DatasetFiles:

@@ -1,6 +1,7 @@
 """The published tables, in the feature store TARGET selects: the features (fact), the facility tokens
-(bridge), the facilities and the locations (dimensions). The contract with the data science project
-`pfas_trace`, which joins them on `location_id` and `facility_id`.
+(bridge), the facilities and the locations (dimensions), and the substances (one row per sample and chemical).
+The contract with the data science project `pfas_trace`, which joins them on `location_id`, `facility_id` and
+`sample_id`.
 
 Every table exists twice: `<table>` holds the current publication, `<table>_history` every publication,
 partitioned by `publication_date`. A model trained on a publication can read it again from the history.
@@ -19,14 +20,16 @@ FEATURE_TABLE: str = "pfas_features"
 FACILITY_TOKENS_TABLE: str = "pfas_facility_tokens"
 FACILITIES_TABLE: str = "pfas_facilities"
 LOCATIONS_TABLE: str = "pfas_locations"
+SUBSTANCES_TABLE: str = "pfas_substances"
 HISTORY_SUFFIX: str = "_history"
 
 # From the expected queries (README, "Partitioning and clustering"): features are filtered by year and matrix
 # and joined to the tokens on location_id; the tokens are too small to partition and have no time column.
-# The dimensions are small enough to read whole.
+# The dimensions are small enough to read whole. The substances (~19 million rows) are read per sample.
 LAYOUTS: dict[str, Layout] = {
     FEATURE_TABLE: Layout(partition_by="date", partition_unit="YEAR", cluster_by=("matrix", "location_id")),
     FACILITY_TOKENS_TABLE: Layout(cluster_by=("location_id",)),
+    SUBSTANCES_TABLE: Layout(cluster_by=("sample_id",)),
 }
 
 

@@ -16,6 +16,7 @@ from pfas_import.repository.files import (
     IMPORT_SOURCE_KEY,
     LOCATIONS_KEY,
     RAW_SOURCE_KEY,
+    SUBSTANCES_KEY,
     DatasetFiles,
 )
 from pfas_import.source.pfas_hub import DownloadStream
@@ -126,15 +127,15 @@ def test_load_publishes_every_table_and_records_the_publication(files):
     day = dt.date(2026, 12, 1)
     for key, column in (
         (IMPORT_SOURCE_KEY, "pfas_sum"), (FACILITY_TOKENS_KEY, "rank"), (FACILITIES_KEY, "facility_id"),
-        (LOCATIONS_KEY, "location_id"),
+        (LOCATIONS_KEY, "location_id"), (SUBSTANCES_KEY, "sample_id"),
     ):
         files.write_import(key, pd.DataFrame({"publication_date": [day], column: [1]}))
-    tables = PublishedTables(FakeTable(), FakeTable(), FakeTable(), FakeTable(), FakeTable())  # pyright: ignore[reportArgumentType]
+    tables = PublishedTables(FakeTable(), FakeTable(), FakeTable(), FakeTable(), FakeTable(), FakeTable())  # pyright: ignore[reportArgumentType]
 
     load.run(files, Publication(tables, state))  # pyright: ignore[reportArgumentType]
 
-    published = [t.published for t in (tables.features, tables.facility_tokens, tables.facilities, tables.locations)]
-    assert [len(p) for p in published] == [1, 1, 1, 1]
+    published = [t.published for t in (tables.features, tables.facility_tokens, tables.facilities, tables.locations, tables.substances)]
+    assert [len(p) for p in published] == [1, 1, 1, 1, 1]
     assert published[2][0].columns.tolist() == ["publication_date", "facility_id"]
     assert (state.publication_date, state.key, state.feature_columns) == (
         day, RAW_SOURCE_KEY, ["publication_date", "pfas_sum"]

@@ -15,6 +15,7 @@ from pfas_import.repository.features import (
     FACILITIES_TABLE,
     FACILITY_TOKENS_TABLE,
     LOCATIONS_TABLE,
+    SUBSTANCES_TABLE,
     FeatureRepository,
 )
 from pfas_import.repository.files import DatasetFiles
@@ -43,6 +44,7 @@ class PublishedTables:
     facility_tokens: FeatureRepository
     facilities: FeatureRepository
     locations: FeatureRepository
+    substances: FeatureRepository
     # pfas_publications, read through the same interface as the tables
     publications: FeatureRepository
 
@@ -53,6 +55,7 @@ class PublishedTables:
             FeatureRepository(store, FACILITY_TOKENS_TABLE),
             FeatureRepository(store, FACILITIES_TABLE),
             FeatureRepository(store, LOCATIONS_TABLE),
+            FeatureRepository(store, SUBSTANCES_TABLE),
             FeatureRepository(store, STATE_TABLE),
         )
 
