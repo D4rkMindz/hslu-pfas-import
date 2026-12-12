@@ -1,6 +1,7 @@
 """`pfas_import transform`: turn the latest raw download into the feature files in the import bucket.
 
-- reads raw/last_download.parquet from the data lake, only the columns and rows (mainland France) it needs
+- reads raw/last_download.parquet from the data lake, only the columns and rows (mainland France) it needs,
+  with each batch's `pfas_values` text replaced by the substance count
 - extracts the features, the facility tokens, the facilities and the locations, all with the
   `publication_date` of this run, and writes them to import/last_import.parquet,
   last_facility_tokens.parquet, last_facilities.parquet and last_locations.parquet
@@ -13,7 +14,7 @@ import logging
 import time
 from dataclasses import dataclass
 
-from pfas_import.domain.features import RAW_COLUMNS, filter_mainland_france, transform_all
+from pfas_import.domain.features import RAW_COLUMNS, prepare_raw_batch, transform_all
 from pfas_import.repository.files import FACILITIES_KEY, FACILITY_TOKENS_KEY, LOCATIONS_KEY, DatasetFiles
 
 logger = logging.getLogger(__name__)
@@ -40,7 +41,7 @@ def run(
     logger.info("========== process_dataset started ==========")
     logger.info("Source object: %s", files.raw_url(raw_source_file))
 
-    raw_df = files.read_raw(raw_source_file, columns=RAW_COLUMNS, batch_filter=filter_mainland_france)
+    raw_df = files.read_raw(raw_source_file, columns=RAW_COLUMNS, batch_filter=prepare_raw_batch)
     logger.info("Available: %s rows", len(raw_df))
 
     logger.info("Starting feature transformation")

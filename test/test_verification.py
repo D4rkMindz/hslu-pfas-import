@@ -81,10 +81,13 @@ def valid_features() -> pd.DataFrame:
         "unit": ["ng/l", "ng/l", "ng/l", "ng/kg dw"],
         "type": ["Sampling location"] * 4,
         "sector": [None] * 4,
+        "dataset_name": ["d"] * 4,
+        "n_substances": pd.array([5, 3, None, 40], dtype="Int16"),
         # Dense rank of the sorted (lat, lon): Corsica 0, Marseille 1, Lyon 2, Paris 3.
         "location_id": np.array([3, 2, 1, 0], dtype=np.int64),
     })
     df.insert(1, "year", df["date"].dt.year.astype(np.int64))
+    df.insert(2, "month", df["date"].dt.month.astype(np.int64))
     df.insert(0, "publication_date", [PUBLICATION] * len(df))
     for prefix in PREFIXES:
         df[f"{prefix}_distance_min"] = np.array([d for d, _, _ in FEATURES], dtype=np.float32)
@@ -474,7 +477,7 @@ class TestTransformContract:
             return {
                 "category": category, "country": "France", "lat": lat, "lon": lon, "date": "2024-05-01",
                 "year": 2024, "name": f"{category} {lat}", "city": "x", "pfas_sum": 1.0, "matrix": "Groundwater",
-                "unit": "ng/l", "type": "Sampling location", "sector": None, **extra,
+                "unit": "ng/l", "type": "Sampling location", "sector": None, "dataset_name": "d", **extra,
             }
 
         def facility(category, lat, lon, **extra):
