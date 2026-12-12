@@ -301,11 +301,16 @@ def main(
         logger.info("Verifying %s against %s (%s rows)", features.name, source_file, len(expected))
         results = run(features, expected, today, locations.table_sql)
         results += run_history(features, expected, "")
+        results += run_publications(published.publications, expected)
+        # One import file in memory at a time: the substances (~19 million rows) next to the others exceed
+        # the 2 GB of a pipeline step.
+        del expected
 
         expected_tokens = read_import_file(tokens_file)
         logger.info("Verifying %s against %s (%s rows)", tokens.name, tokens_file, len(expected_tokens))
         results += run_tokens(tokens, expected_tokens, features.table_sql, facilities.table_sql)
         results += run_history(tokens, expected_tokens, checks.TOKEN_LABEL)
+        del expected_tokens
 
         for (table, label, key, not_null), key_file, required in zip(
             _dimensions(published),
@@ -317,6 +322,7 @@ def main(
             logger.info("Verifying %s against %s (%s rows)", table.name, key_file, len(expected_dimension))
             results += run_dimension(table, expected_dimension, label, key, required, not_null)
             results += run_history(table, expected_dimension, label)
+            del expected_dimension
 
         expected_substances = read_import_file(SUBSTANCES_KEY)
         logger.info(
@@ -324,8 +330,6 @@ def main(
         )
         results += run_substances(published.substances, expected_substances, features.table_sql)
         results += run_history(published.substances, expected_substances, checks.SUBSTANCE_LABEL)
-
-        results += run_publications(published.publications, expected)
 
     errors, warnings = report(results)
     logger.info("Verification finished in %.1f s", time.monotonic() - started_at)

@@ -211,8 +211,9 @@ def _range_columns(columns: Sequence[str]) -> list[str]:
 def file_aggregates(df: pd.DataFrame, columns: Sequence[str], numeric: Sequence[str]) -> Aggregates:
     ranges = {}
     for column in _range_columns(columns):
-        values = pd.to_datetime(df[column])
-        ranges[column] = (values.min(), values.max())
+        # min/max first: converting the whole column would be ~0.3 GB for the 19 million substance rows.
+        values = df[column].dropna()
+        ranges[column] = (pd.Timestamp(values.min()), pd.Timestamp(values.max()))
     return Aggregates(
         rows=len(df),
         non_null={c: int(df[c].notna().sum()) for c in columns},
