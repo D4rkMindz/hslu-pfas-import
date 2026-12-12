@@ -18,7 +18,8 @@ logger = logging.getLogger(__name__)
 
 HASH_CHUNK_SIZE = 8 * 1024 * 1024
 HASH_LOG_INTERVAL = 64 * 1024 * 1024
-PARQUET_BATCH_ROWS = 100_000
+# Small batches: `pfas_values` holds long JSON texts, a batch of 100,000 rows peaked at ~1.9 GB while reading it, 10,000 at ~0.5 GB.
+PARQUET_BATCH_ROWS = 10_000
 
 
 class ObjectStore:

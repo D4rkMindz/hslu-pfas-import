@@ -131,7 +131,7 @@ PostgreSQL (development, midterm).
 ## Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) with Docker Compose, and [make](https://www.gnu.org/software/make/).
-  Give Docker at least 4 GB of memory: a pipeline step may use up to 2 GB (the transform peaks at about 1.5 GB).
+  Give Docker at least 4 GB of memory: a pipeline step may use up to 2 GB (the transform peaks at about 1.4 GB).
 - `TARGET=cloud` only: the [gcloud CLI](https://cloud.google.com/sdk/docs/install),
   [Terraform](https://developer.hashicorp.com/terraform/install) >= 1.7 and a Google account with a billing account.
   By list prices this costs well under 1 USD per month: 0.7 GB in BigQuery, up to ~3.5 GB of versioned files in
@@ -317,7 +317,7 @@ the use case needs it:
 
 | # | Step                                     | Why                                                                                                                                           |
 |---|------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
-| 1 | Read 13 of 21 columns, in batches of 100,000 rows, keeping only mainland France | the free-text columns took ~3 GB RAM and got the task killed; the model doesn't use them. Peak memory is now about 1.5 GB |
+| 1 | Read 13 of 21 columns, in batches of 10,000 rows, keeping only mainland France | the free-text columns took ~3 GB RAM and got the task killed; the model doesn't use them. Batches of 100,000 rows still took ~1.9 GB to read the long `pfas_values` texts, so the second pass for `pfas_substances` was killed on the server (exit 137). Peak memory is now about 1.4 GB |
 | 2 | Mainland France with Corsica: `country = 'France'` and lat 41.3..51.1, lon -5.2..9.6 | 83 % of all measurements are in France, and `pfas_trace` models France. In the overseas departments the nearest source would be in mainland France, thousands of km away, which says nothing |
 | 3 | Drop measurements without `lat`, `lon` or a `date` that parses | no distance without a place; no time analysis without a date. One broken date must not stop the monthly run |
 | 4 | Tier 1: for each source category (`producer`, `user`, `presumptive`) the distance to the nearest source in km and the number of sources at 0–1, 1–2, 2–5, 5–25 and 25–50 km, and the density Σ exp(−d / 2 km) over the sources within 10 km | the model's hypothesis: contamination falls with the distance to a source and rises with the number of sources nearby. The bands are disjoint, so the counts don't repeat each other; the fine bands and the density tell a cluster next to a measurement from one a few km away |

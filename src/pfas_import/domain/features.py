@@ -234,7 +234,8 @@ class SubstanceBatches(_RowNumbering):
         """The `pfas_substances` table from the concatenated results of `__call__` (which it changes)."""
         # In place: a copy of the 19 million rows would be 0.3 GB more at the peak.
         coded[SUBSTANCE_COLUMN] = pd.Categorical.from_codes(coded[SUBSTANCE_COLUMN], list(self._codes))
-        coded.insert(0, PUBLICATION_DATE_COLUMN, [publication_date] * len(coded))
+        # np.full, not a list: a list of 19 million dates next to the column was 0.15 GB more at the peak.
+        coded.insert(0, PUBLICATION_DATE_COLUMN, np.full(len(coded), publication_date, dtype=object))
         return coded
 
 
