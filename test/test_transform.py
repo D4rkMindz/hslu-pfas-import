@@ -179,3 +179,4 @@ class TestSubstanceRows:
         assert table["sample_id"].tolist() == [1, 1, 2]
         assert table["substance"].tolist() == ["PFOA", "X", "PFOA"]
         assert table["substance"].dtype == "category"
+        assert table["publication_date"].tolist() == [pd.Timestamp("2026-12-01").date()] * 3
