@@ -1,7 +1,7 @@
 """Implements the whole data transformation process.
 
 `transform_all` builds the four published tables from the raw dataset, each with the `publication_date` of
-the run as its first column:
+the run as its first column (`substance_table` builds the fifth, in a second pass over the raw file):
 
 - `features` (pfas_features, the fact table): one row per measurement with the nearest-source distances and
   band counts per source group, plus `year` and `location_id`
@@ -11,6 +11,9 @@ the run as its first column:
 - `facilities` (pfas_facilities, a dimension): one row per PFAS source facility, key `facility_id`
 - `locations` (pfas_locations, a dimension): one row per measurement location, key `location_id`, with the
   proximity features (they depend on the place only)
+- `substances` (pfas_substances): one row per (`sample_id`, `substance`) its lab analysed, with the detected
+  `value` (0 when not detected) and `detected`; `sample_id` is the row number of the measurement in the raw
+  file and also a column of `features`, so a model can learn each chemical separately
 
 `FacilityIndex` turns any point into the same features and tokens, so `pfas_trace` can serve places
 without a measurement. `transform` returns only the features, for callers that need just that table.
@@ -66,16 +69,22 @@ FACILITY_ID_COLUMN: str = "facility_id"
 PUBLICATION_DATE_COLUMN: str = "publication_date"
 # The raw columns transform_all reads. The others are mostly free text (details, pfas_values, source_text)
 # that took ~3 GB in memory and got the task OOM-killed.
-# `pfas_values` is the exception: `prepare_raw_batch` replaces it per read batch by its count, so its text
+# `pfas_values` is the exception: `RawBatchPreparer` replaces it per read batch by its count, so its text
 # never stays in memory.
 RAW_COLUMNS: list[str] = ["category", "country", *MEASUREMENT_COLUMNS, "pfas_values"]
 SUBSTANCE_COUNT_COLUMN: str = "n_substances"
+# The row number of a measurement in the whole raw file (0-based, before any filtering): unique within a
+# publication, the key of `pfas_substances`.
+SAMPLE_ID_COLUMN: str = "sample_id"
+SUBSTANCE_COLUMN: str = "substance"
+SUBSTANCE_VALUE_COLUMN: str = "value"
+SUBSTANCE_DETECTED_COLUMN: str = "detected"
 _NON_DETECT_COLUMN: str = "_lists_non_detect"
 # Below this share of samples listing a non-detect, a dataset's lists may hold only detected substances, so
 # the count would leak the result.
 MIN_NON_DETECT_SHARE: float = 0.9
 # Per-measurement columns that are not source columns.
-DERIVED_MEASUREMENT_COLUMNS: list[str] = [SUBSTANCE_COUNT_COLUMN, "month"]
+DERIVED_MEASUREMENT_COLUMNS: list[str] = [SAMPLE_ID_COLUMN, SUBSTANCE_COUNT_COLUMN, "month"]
 
 # Facility tokens: the K nearest facilities of a measurement location, up to MAX_FACILITY_KM away.
 # With K=32 the median location keeps all facilities within 50 km (median count 17, p90 51).
@@ -142,9 +151,91 @@ def add_substance_counts(df: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
-def prepare_raw_batch(df: pd.DataFrame) -> pd.DataFrame:
-    """The batch filter of the transform step: mainland France only, `pfas_values` replaced by its counts."""
-    return add_substance_counts(filter_mainland_france(df))
+class _RowNumbering:
+    """Numbers the rows of consecutive raw batches with a running offset, so a row has the same `sample_id`
+    in every pass over the file. Call `number` on each batch, in file order, before any filtering."""
+
+    def __init__(self) -> None:
+        self._next_row = 0
+
+    def number(self, df: pd.DataFrame) -> pd.DataFrame:
+        first = self._next_row
+        self._next_row += len(df)
+        return df.assign(**{SAMPLE_ID_COLUMN: np.arange(first, self._next_row, dtype=np.int64)})
+
+
+class RawBatchPreparer(_RowNumbering):
+    """The batch filter of the transform step: numbers the rows, keeps mainland France only and replaces
+    `pfas_values` by its counts. Stateful (the row offset), so use one instance per pass over the file."""
+
+    def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+        return add_substance_counts(filter_mainland_france(self.number(df)))
+
+
+def _detected_value(entry: dict) -> float | None:
+    """The detected value of a `pfas_values` entry: numeric, no `less_than`, above 0; else None."""
+    value = entry.get("value")
+    numeric = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return float(value) if numeric and entry.get("less_than") is None and value > 0 else None
+
+
+def substance_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per (sample, substance) of the batch `df` (`sample_id`, `pfas_values`): the sum of the detected
+    values (0.0 if none) and whether any entry was detected, so isomers of one substance become one row.
+    Invalid JSON and entries without a substance name are skipped."""
+    ids: list[int] = []
+    names: list[str] = []
+    values: list[float] = []
+    for sample_id, text in zip(df[SAMPLE_ID_COLUMN], df["pfas_values"]):
+        try:
+            entries = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        for entry in entries if isinstance(entries, list) else []:
+            name = entry.get("substance") if isinstance(entry, dict) else None
+            if isinstance(name, str) and name:
+                ids.append(sample_id)
+                names.append(name)
+                value = _detected_value(entry)
+                values.append(-1.0 if value is None else value)  # -1 marks not detected: a detected value is above 0
+    rows = pd.DataFrame({
+        SAMPLE_ID_COLUMN: np.array(ids, dtype=np.int64), SUBSTANCE_COLUMN: names, SUBSTANCE_VALUE_COLUMN: values,
+    })
+    rows[SUBSTANCE_DETECTED_COLUMN] = rows[SUBSTANCE_VALUE_COLUMN] > 0
+    rows[SUBSTANCE_VALUE_COLUMN] = rows[SUBSTANCE_VALUE_COLUMN].clip(lower=0)
+    merged = rows.groupby([SAMPLE_ID_COLUMN, SUBSTANCE_COLUMN], sort=False, as_index=False).agg(
+        {SUBSTANCE_VALUE_COLUMN: "sum", SUBSTANCE_DETECTED_COLUMN: "any"}
+    )
+    merged[SUBSTANCE_VALUE_COLUMN] = merged[SUBSTANCE_VALUE_COLUMN].astype(np.float32)
+    return merged
+
+
+class SubstanceBatches(_RowNumbering):
+    """The batch filter of the second pass over the raw file (columns: `pfas_values` only): numbers the rows
+    like `RawBatchPreparer`, keeps the samples in `published_ids` and returns their `substance_rows`.
+
+    The substance names are replaced by int32 codes of a growing vocabulary, because concatenating batches of
+    strings (~19 million rows) would keep one Python string per row. `table` turns the codes back."""
+
+    def __init__(self, published_ids: np.ndarray) -> None:
+        super().__init__()
+        self._published_ids = published_ids
+        self._codes: dict[str, int] = {}
+
+    def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+        numbered = self.number(df)
+        rows = substance_rows(numbered[numbered[SAMPLE_ID_COLUMN].isin(self._published_ids)])
+        rows[SUBSTANCE_COLUMN] = np.array(
+            [self._codes.setdefault(name, len(self._codes)) for name in rows[SUBSTANCE_COLUMN]], dtype=np.int32
+        )
+        return rows
+
+    def table(self, coded: pd.DataFrame, publication_date: dt.date) -> pd.DataFrame:
+        """The `pfas_substances` table from the concatenated results of `__call__` (which it changes)."""
+        # In place: a copy of the 19 million rows would be 0.3 GB more at the peak.
+        coded[SUBSTANCE_COLUMN] = pd.Categorical.from_codes(coded[SUBSTANCE_COLUMN], list(self._codes))
+        coded.insert(0, PUBLICATION_DATE_COLUMN, [publication_date] * len(coded))
+        return coded
 
 
 def _normalize_feature_name(value: str) -> str:
@@ -197,7 +288,7 @@ def _measurements(df: pd.DataFrame) -> pd.DataFrame:
         logger.warning("Dropping %s measurements with an unparseable date", unparseable_dates)
 
     valid: pd.Series = measurements & df[["lat", "lon"]].notna().all(axis=1) & has_date
-    return df.loc[valid, [*MEASUREMENT_COLUMNS, SUBSTANCE_COUNT_COLUMN, _NON_DETECT_COLUMN]].copy().reset_index(drop=True)
+    return df.loc[valid, [*MEASUREMENT_COLUMNS, SAMPLE_ID_COLUMN, SUBSTANCE_COUNT_COLUMN, _NON_DETECT_COLUMN]].copy().reset_index(drop=True)
 
 
 def _presumptive_with_groups(df: pd.DataFrame, keep_ungrouped: bool = False) -> pd.DataFrame:
@@ -494,6 +585,8 @@ def _locations(feature_df: pd.DataFrame) -> pd.DataFrame:
 
 def transform_all(df: pd.DataFrame, publication_date: dt.date | None = None) -> TransformOutput:
     """Extract the published tables from the raw dataset; `publication_date` defaults to today (UTC)."""
+    if SAMPLE_ID_COLUMN not in df.columns:  # not numbered per batch, e.g. in tests
+        df = df.assign(**{SAMPLE_ID_COLUMN: np.arange(len(df), dtype=np.int64)})
     mainland_df = filter_mainland_france(df)
     if SUBSTANCE_COUNT_COLUMN not in mainland_df.columns:  # not prepared per batch, e.g. in tests
         mainland_df = add_substance_counts(mainland_df)
@@ -538,6 +631,7 @@ def transform_all(df: pd.DataFrame, publication_date: dt.date | None = None) -> 
 
     logger.info("Compressing dataframes...")
     feature_df = _compress_dataframe(feature_df)
+    feature_df[SAMPLE_ID_COLUMN] = feature_df[SAMPLE_ID_COLUMN].astype(np.int64)  # as in pfas_substances
     tokens_df = _compress_dataframe(tokens_df)
     # From the compressed features, so a location has exactly the values of its measurements.
     locations_df = _locations(feature_df)
