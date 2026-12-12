@@ -22,8 +22,10 @@ One row per measurement in mainland France (incl. Corsica).
 | Column | Type | Meaning |
 |---|---|---|
 | `publication_date` | date | the publication the row belongs to: the day of its transform run (UTC), the same in every row and table of one publication |
-| `date`, `lat`, `lon`, `name`, `city`, `pfas_sum`, `matrix`, `unit`, `type`, `sector` | | measurement columns of the source |
+| `date`, `lat`, `lon`, `name`, `city`, `pfas_sum`, `matrix`, `unit`, `type`, `sector`, `dataset_name` | | measurement columns of the source |
 | `year` | integer | year of the measurement, taken from the source column `year` (equals the year of `date`) |
+| `n_substances` | integer, nullable | substances the sample lists, detected or below the detection limit; NULL for datasets in which fewer than 90% of samples list a non-detect, because there the list may hold only detected substances |
+| `month` | integer | month of `date`, 1-12 |
 | `location_id` | integer | dense rank 0..n-1 of the sorted unique (`lat`, `lon`); the join key to `pfas_locations` and `pfas_facility_tokens` |
 | `<prefix>_distance_min` | float | distance in km to the nearest source of the group |
 | `<prefix>_count_0_1km`, `_count_1_2km`, `_count_2_5km`, `_count_5_25km`, `_count_25_50km` | integer | sources of the group in each band |

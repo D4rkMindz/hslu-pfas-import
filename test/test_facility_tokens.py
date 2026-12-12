@@ -31,7 +31,7 @@ def measurement(lat, lon, name="m", date="2024-05-01", country="France"):
     return {
         "category": "Measurement", "country": country, "lat": lat, "lon": lon, "date": date,
         "year": int(date[:4]) if date else None, "name": name, "city": "x", "pfas_sum": 1.0,
-        "matrix": "Groundwater", "unit": "ng/l", "type": "Sampling location", "sector": None,
+        "matrix": "Groundwater", "unit": "ng/l", "type": "Sampling location", "sector": None, "dataset_name": "d",
     }
 
 
@@ -39,7 +39,7 @@ def facility(category, lat, lon, type="t", sector=None, country="France"):
     return {
         "category": category, "country": country, "lat": lat, "lon": lon, "date": None, "year": None,
         "name": f"{category} {lat} {lon}", "city": "x", "pfas_sum": None, "matrix": None, "unit": None,
-        "type": type, "sector": sector,
+        "type": type, "sector": sector, "dataset_name": "d",
     }
 
 

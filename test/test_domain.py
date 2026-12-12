@@ -84,7 +84,7 @@ def raw_dataset(*presumptive_sectors: str) -> pd.DataFrame:
         return {
             "category": category, "country": "France", "lat": lat, "lon": lon, "date": "2024-05-01",
             "year": 2024, "name": f"{category} {lat}", "city": "x", "pfas_sum": 1.0, "matrix": "Groundwater",
-            "unit": "ng/l", "type": "Sampling location", "sector": None, **extra,
+            "unit": "ng/l", "type": "Sampling location", "sector": None, "dataset_name": "d", **extra,
         }
 
     return pd.DataFrame([
@@ -108,7 +108,7 @@ class TestTransformErrors:
 
     def test_needs_only_the_raw_columns(self):
         """The pipeline reads only RAW_COLUMNS, so the transform must not use any other column."""
-        raw = raw_dataset("Metal works").assign(details="long free text")
+        raw = raw_dataset("Metal works").assign(details="long free text", pfas_values=None)
 
         assert_frame_equal(transform(raw[RAW_COLUMNS]), transform(raw))
 

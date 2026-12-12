@@ -4,7 +4,9 @@ from pfas_import.domain.features import (
     MAX_PREFIX_LENGTH,
     POSTGRES_MAX_IDENTIFIER_LENGTH,
     _normalize_feature_name,
+    add_substance_counts,
     transform,
+    transform_all,
 )
 
 
@@ -30,11 +32,12 @@ class TestNormalizeFeatureName:
         assert name.lower().replace(" ", "_").startswith(prefix)
 
 
-def record(category, lat, lon, sector=None, date=None):
+def record(category, lat, lon, sector=None, date=None, dataset_name="d", pfas_values=None):
     return {
         "category": category, "country": "France", "lat": lat, "lon": lon, "date": date,
         "year": int(date[:4]) if date else None, "name": "n", "city": "c",
         "pfas_sum": 1.0, "matrix": "Groundwater", "unit": "ng/l", "type": "t", "sector": sector,
+        "dataset_name": dataset_name, "pfas_values": pfas_values,
     }
 
 
@@ -62,3 +65,46 @@ def test_every_column_fits_postgres_identifiers():
 
     assert "manufacture_of_other_fabricated_metal_products_count_25_50km" in features.columns
     assert max(len(c) for c in features.columns) <= POSTGRES_MAX_IDENTIFIER_LENGTH
+
+
+DETECTED = '[{"substance": "PFOA", "value": 1.0}]'
+WITH_NON_DETECT = '[{"substance": "PFOA", "value": 1.0}, {"substance": "X", "less_than": 20.0}]'
+
+
+class TestSubstanceCounts:
+    def test_counts_and_flags_and_drops_text(self):
+        df = pd.DataFrame({"pfas_values": [WITH_NON_DETECT, DETECTED, None, "", "{bad"]})
+        original = df.copy()
+
+        result = add_substance_counts(df)
+
+        assert result["n_substances"].tolist() == [2, 1, pd.NA, pd.NA, pd.NA]
+        assert result["_lists_non_detect"].tolist() == [True, False, False, False, False]
+        assert "pfas_values" not in result.columns
+        pd.testing.assert_frame_equal(df, original)
+
+
+class TestProtocolColumns:
+    def rows(self, dataset_name, texts):
+        return [
+            record("Measurement", 48.0 + i / 10, 2.0, date="2020-03-05", dataset_name=dataset_name, pfas_values=t)
+            for i, t in enumerate(texts)
+        ]
+
+    def test_dataset_listing_non_detects_keeps_count_others_get_na(self):
+        raw = pd.DataFrame(
+            self.rows("full", [WITH_NON_DETECT] * 3) + self.rows("partial", [WITH_NON_DETECT, DETECTED])
+        )
+
+        features = transform(raw)
+
+        assert features.loc[features["dataset_name"] == "full", "n_substances"].tolist() == [2, 2, 2]
+        assert features.loc[features["dataset_name"] == "partial", "n_substances"].isna().all()
+        assert (features["month"] == 3).all()
+
+    def test_locations_have_no_per_measurement_columns(self):
+        raw = pd.DataFrame(self.rows("full", [WITH_NON_DETECT]))
+
+        locations = transform_all(raw).locations
+
+        assert not {"n_substances", "month", "dataset_name"} & set(locations.columns)

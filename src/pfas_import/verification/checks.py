@@ -27,11 +27,11 @@ PUBLICATION_DATE = "publication_date"
 # Measurement columns of the feature table (contract with the data science project `pfas_trace`).
 BASE_COLUMNS: tuple[str, ...] = (
     PUBLICATION_DATE, "date", "year", "lat", "lon", "name", "city", "pfas_sum", "matrix", "unit", "type", "sector",
-    "location_id",
+    "dataset_name", "n_substances", "month", "location_id",
 )
 # These may never be NULL. `city` and `sector` may, they are empty in the source.
 NOT_NULL_COLUMNS: tuple[str, ...] = (
-    PUBLICATION_DATE, "date", "year", "lat", "lon", "name", "pfas_sum", "matrix", "unit", "location_id",
+    PUBLICATION_DATE, "date", "year", "lat", "lon", "name", "pfas_sum", "matrix", "unit", "month", "location_id",
 )
 
 # Facility tokens: the nearest facilities per measurement location, joined to the features on location_id
