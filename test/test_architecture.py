@@ -35,7 +35,7 @@ PURE_FORBIDDEN: tuple[str, ...] = (
     "kestra",
 )
 TABLE_NAMES: tuple[str, ...] = (
-    "pfas_features", "pfas_facility_tokens", "pfas_facilities", "pfas_locations", "pfas_publications",
+    "pfas_features", "pfas_facility_tokens", "pfas_facilities", "pfas_locations", "pfas_substances", "pfas_publications",
 )
 
 

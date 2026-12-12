@@ -16,7 +16,13 @@ import pandas as pd
 
 from pfas_import.domain.sql_dialect import Dialect
 from pfas_import.repository import factory
-from pfas_import.repository.files import FACILITIES_KEY, FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY, LOCATIONS_KEY
+from pfas_import.repository.files import (
+    FACILITIES_KEY,
+    FACILITY_TOKENS_KEY,
+    IMPORT_SOURCE_KEY,
+    LOCATIONS_KEY,
+    SUBSTANCES_KEY,
+)
 from pfas_import.verification import checks
 from pfas_import.verification.checks import CheckResult, Severity
 
@@ -57,6 +63,7 @@ class PublishedTables(Protocol):
     facility_tokens: PublishedTable
     facilities: PublishedTable
     locations: PublishedTable
+    substances: PublishedTable
     publications: PublishedTable
 
 
@@ -160,6 +167,21 @@ def run_dimension(
     rules_sql = checks.dimension_rule_checks_sql(target.table_sql, table_columns, target.dialect, label, key, not_null)
     if rules_sql:
         results += checks.rule_results(target.query(rules_sql))
+    return results
+
+
+def run_substances(target: PublishedTable, expected: pd.DataFrame, features_table_sql: str) -> list[CheckResult]:
+    """All checks of the substance table `target` against its import file content `expected`: no key of its
+    own (a sample has many rows), so the dimension checks without a key, and every sample_id is a feature row."""
+    label = checks.SUBSTANCE_LABEL
+    results = run_dimension(
+        target, expected, label, "", checks.SUBSTANCE_COLUMNS, checks.SUBSTANCE_NOT_NULL_COLUMNS
+    )
+    if "sample_id" in target.columns():
+        results += checks.rule_results(target.query(checks.references_sql(
+            target.table_sql, "sample_id", features_table_sql, target.dialect,
+            f"{label}every sample_id exists in the feature table",
+        )))
     return results
 
 
@@ -295,6 +317,13 @@ def main(
             logger.info("Verifying %s against %s (%s rows)", table.name, key_file, len(expected_dimension))
             results += run_dimension(table, expected_dimension, label, key, required, not_null)
             results += run_history(table, expected_dimension, label)
+
+        expected_substances = read_import_file(SUBSTANCES_KEY)
+        logger.info(
+            "Verifying %s against %s (%s rows)", published.substances.name, SUBSTANCES_KEY, len(expected_substances)
+        )
+        results += run_substances(published.substances, expected_substances, features.table_sql)
+        results += run_history(published.substances, expected_substances, checks.SUBSTANCE_LABEL)
 
         results += run_publications(published.publications, expected)
 

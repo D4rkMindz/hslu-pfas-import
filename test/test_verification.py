@@ -17,7 +17,13 @@ import pytest
 
 from pfas_import.domain.features import transform, transform_all
 from pfas_import.domain.sql_dialect import BIGQUERY, POSTGRES
-from pfas_import.repository.files import FACILITIES_KEY, FACILITY_TOKENS_KEY, IMPORT_SOURCE_KEY, LOCATIONS_KEY
+from pfas_import.repository.files import (
+    FACILITIES_KEY,
+    FACILITY_TOKENS_KEY,
+    IMPORT_SOURCE_KEY,
+    LOCATIONS_KEY,
+    SUBSTANCES_KEY,
+)
 from pfas_import.verification import checks, verify
 from pfas_import.verification.checks import CheckResult, Severity
 
@@ -82,6 +88,7 @@ def valid_features() -> pd.DataFrame:
         "type": ["Sampling location"] * 4,
         "sector": [None] * 4,
         "dataset_name": ["d"] * 4,
+        "sample_id": np.array([0, 2, 3, 7], dtype=np.int64),
         "n_substances": pd.array([5, 3, None, 40], dtype="Int16"),
         # Dense rank of the sorted (lat, lon): Corsica 0, Marseille 1, Lyon 2, Paris 3.
         "location_id": np.array([3, 2, 1, 0], dtype=np.int64),
@@ -119,6 +126,17 @@ def valid_locations() -> pd.DataFrame:
     columns = ["publication_date", "location_id", "lat", "lon",
                *(c for p in PREFIXES for c in checks.feature_columns(p))]
     return features[columns].sort_values("location_id").reset_index(drop=True)
+
+
+def valid_substances() -> pd.DataFrame:
+    """Two substances for the first two samples of `valid_features`; the other two have none listed."""
+    return pd.DataFrame({
+        "publication_date": [PUBLICATION] * 3,
+        "sample_id": np.array([0, 0, 2], dtype=np.int64),
+        "substance": ["PFOA", "PFOS", "PFOA"],
+        "value": np.array([1.5, 0.0, 2.0], dtype=np.float32),
+        "detected": [True, False, True],
+    })
 
 
 def results_for(file_df: pd.DataFrame, table_df: pd.DataFrame | None = None) -> dict[str, CheckResult]:
@@ -788,6 +806,7 @@ class TestMain:
                 keys[1]: valid_tokens() if token_file is None else token_file,
                 FACILITIES_KEY: valid_facilities(),
                 LOCATIONS_KEY: valid_locations(),
+                SUBSTANCES_KEY: valid_substances(),
             }
             read: list[str] = []
             monkeypatch.setattr(verify, "open_targets", lambda: self.targets(
@@ -813,6 +832,7 @@ class TestMain:
             facility_tokens=DuckDBTarget(tokens, TOKENS_TABLE, con),
             facilities=DuckDBTarget(valid_facilities(), "pfas_facilities", con),
             locations=DuckDBTarget(valid_locations(), "pfas_locations", con),
+            substances=DuckDBTarget(valid_substances(), "pfas_substances", con),
             publications=DuckDBTarget(publications, "pfas_publications", con),
         )
 
@@ -849,7 +869,7 @@ class TestMain:
     def test_reads_every_import_file(self, run_main):
         _, read = run_main(valid_features())
 
-        assert read == ["features.parquet", "tokens.parquet", FACILITIES_KEY, LOCATIONS_KEY]
+        assert read == ["features.parquet", "tokens.parquet", FACILITIES_KEY, LOCATIONS_KEY, SUBSTANCES_KEY]
 
     def test_default_keys(self, monkeypatch):
         read: list[str] = []
@@ -858,6 +878,7 @@ class TestMain:
             FACILITY_TOKENS_KEY: valid_tokens(),
             FACILITIES_KEY: valid_facilities(),
             LOCATIONS_KEY: valid_locations(),
+            SUBSTANCES_KEY: valid_substances(),
         }
         monkeypatch.setattr(verify, "open_targets", lambda: self.targets(
             valid_features(), valid_tokens(), self.PUBLICATIONS
@@ -865,7 +886,7 @@ class TestMain:
         monkeypatch.setattr(verify, "read_import_file", lambda key: (read.append(key), files[key])[1])
 
         assert verify.main().exit_code == 0
-        assert read == [IMPORT_SOURCE_KEY, FACILITY_TOKENS_KEY, FACILITIES_KEY, LOCATIONS_KEY]
+        assert read == [IMPORT_SOURCE_KEY, FACILITY_TOKENS_KEY, FACILITIES_KEY, LOCATIONS_KEY, SUBSTANCES_KEY]
 
     def test_reports_the_checks_of_every_table(self, run_main, monkeypatch):
         reported: list[CheckResult] = []
@@ -878,7 +899,8 @@ class TestMain:
         for prefix in (
             "reconciliation:", checks.HISTORY_LABEL, checks.TOKEN_LABEL, checks.TOKEN_LABEL + checks.HISTORY_LABEL,
             checks.FACILITY_LABEL, checks.FACILITY_LABEL + checks.HISTORY_LABEL, checks.LOCATION_LABEL,
-            checks.LOCATION_LABEL + checks.HISTORY_LABEL, checks.PUBLICATIONS_LABEL,
+            checks.LOCATION_LABEL + checks.HISTORY_LABEL, checks.SUBSTANCE_LABEL,
+            checks.SUBSTANCE_LABEL + checks.HISTORY_LABEL, checks.PUBLICATIONS_LABEL,
         ):
             assert any(name.startswith(prefix) for name in names), prefix
         assert all(r.passed for r in reported), [r for r in reported if not r.passed]
@@ -940,6 +962,28 @@ class TestReferences:
         results = verify.run(features, valid_features(), locations_table_sql=locations.table_sql)
 
         assert {r.check for r in results if not r.passed} == {"every location_id exists in the location table"}
+
+
+class TestSubstances:
+    @staticmethod
+    def failed_checks(table: pd.DataFrame | None, features: pd.DataFrame | None = None) -> set[str]:
+        con = duckdb.connect()
+        target = DuckDBTarget(table, "pfas_substances", con)
+        features_table = DuckDBTarget(valid_features() if features is None else features, FEATURES_TABLE, con)
+        results = verify.run_substances(target, valid_substances(), features_table.table_sql)
+        return {r.check for r in results if not r.passed}
+
+    def test_valid_substances_pass(self):
+        assert self.failed_checks(valid_substances()) == set()
+
+    def test_sample_without_a_feature_row(self):
+        """Same sum as 0, 0, 2, so only the reference check fails."""
+        table = valid_substances().assign(sample_id=np.array([-1, 1, 2], dtype=np.int64))
+
+        assert self.failed_checks(table) == {checks.SUBSTANCE_LABEL + "every sample_id exists in the feature table"}
+
+    def test_missing_table(self):
+        assert self.failed_checks(None) == {checks.SUBSTANCE_LABEL + "published table exists"}
 
 
 class TestHistory:
